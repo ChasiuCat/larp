@@ -476,10 +476,10 @@ const MERGE_MAX: u64 = 4 << 20;
 /// unused bytes cost a SATA disk less than another request.
 const MERGE_GAP: u64 = 64 << 10;
 
-/// Whether `next` continues `last`: both read the same file (not memory, not
-/// into pages), `next` starting at most [`MERGE_GAP`] past where `last` ends.
+/// Whether `next` continues `last`: both read the same file object (plain or
+/// compressed; not memory, not into pages, no other option), `next` starting at most [`MERGE_GAP`] past where `last` ends.
 fn continues(last: &Request, next: &Request) -> bool {
-    let from_file = |r: &Request| r.options & (MEMORY_SOURCE | PAGE_DESTINATION) == 0;
+    let from_file = |r: &Request| r.options & !(ZLIB | BCPACK) == 0 && !r.source.is_null();
     let end = last.offset + u64::from(last.source_size);
     from_file(last) && from_file(next) && last.source == next.source && (end..=end + MERGE_GAP).contains(&next.offset)
 }
@@ -502,29 +502,63 @@ fn merges() -> bool {
 /// for file requests, merged ones included.
 static MERGED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// The file bytes a merged start's reads lie in ([`plan_span`]).
+struct Span {
+    /// The file object.
+    file: usize,
+    /// Where the bytes start in the file, and how many.
+    start: u64,
+    len: u64,
+    /// Read on the first request that reads the disk; `Err` once that read
+    /// failed (each then reads on its own).
+    bytes: Option<Result<Vec<u8>, ()>>,
+}
+
 thread_local! {
-    /// The bytes of the merged read this worker is serving: the file object,
-    /// where they start in it, and the bytes ([`read_span`], [`read_from`]).
-    static SPAN: std::cell::RefCell<Option<(usize, u64, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+    /// The span of the merged start this worker is serving ([`read_from`]).
+    static SPAN: std::cell::RefCell<Option<Span>> = const { std::cell::RefCell::new(None) };
 }
 
 /// For more than one job (reads continuing each other, [`Lanes::start_with`]):
-/// reads their whole span in one disk read, which their own reads are then
-/// served from. A span that fails to read leaves each to read on its own.
-fn read_span(jobs: &[Job]) {
+/// the span their reads lie in. Nothing is read here: a request that reads
+/// the disk reads the whole span once ([`from_span`]); requests served
+/// otherwise (a decoded store) read nothing.
+fn plan_span(jobs: &[Job]) {
     let [first, .., last] = jobs else {
         return;
     };
     let (first, last) = (&first.request, &last.request);
-    let len = last.offset + u64::from(last.source_size) - first.offset;
-    let mut span = vec![0; len as usize];
-    let probe = Request { offset: first.offset, source_size: len as u32, ..**first };
-    if read_from(&probe, &mut span).is_ok() {
-        MERGED[0].fetch_add(1, Ordering::Relaxed);
-        MERGED[1].fetch_add(jobs.len() as u64, Ordering::Relaxed);
-        SPAN.set(Some((first.source as usize, first.offset, span)));
-    }
+    let len = (last.offset + u64::from(last.source_size)).saturating_sub(first.offset);
+    SPAN.set(Some(Span { file: first.source as usize, start: first.offset, len, bytes: None }));
     say_merges();
+}
+
+/// Where `n` bytes at `offset` of file object `file` start in `span`, if it
+/// holds them all.
+fn span_offset(span: &Span, file: usize, offset: u64, n: usize) -> Option<usize> {
+    let at = offset.checked_sub(span.start)?;
+    let end = at.checked_add(n as u64)?;
+    (file == span.file && end <= span.len).then_some(at as usize)
+}
+
+/// Serves `out` from the merged span holding it, reading the span the first
+/// time; `None` when there is no such span or its read failed.
+fn from_span(request: &Request, out: &mut [u8]) -> Option<()> {
+    SPAN.with_borrow_mut(|span| {
+        let span = span.as_mut()?;
+        let at = span_offset(span, request.source as usize, request.offset, out.len())?;
+        let bytes = span.bytes.get_or_insert_with(|| {
+            let mut bytes = vec![0; usize::try_from(span.len).map_err(drop)?];
+            let probe = Request { offset: span.start, source_size: u32::try_from(span.len).map_err(drop)?, ..*request };
+            read_file(&probe, &mut bytes).map_err(drop)?;
+            MERGED[0].fetch_add(1, Ordering::Relaxed);
+            Ok(bytes)
+        });
+        let bytes = bytes.as_ref().ok()?;
+        out.copy_from_slice(&bytes[at..at + out.len()]);
+        MERGED[1].fetch_add(1, Ordering::Relaxed);
+        Some(())
+    })
 }
 
 /// Says the disk reads and what merging saved, at most once a minute.
@@ -751,14 +785,60 @@ fn work(scheduler: &'static Scheduler) {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         );
     }
+    // `LARP_DSTORAGE_MERGE=1`: its own loop; without it, the loop below is
+    // the one from before the switch, unchanged.
+    if merges() {
+        return work_merged(scheduler);
+    }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(jobs) = lanes.start_merged() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
-        read_span(&jobs);
+        stats::started(job.queued);
+        let result = execute(&job.request, job.into.as_ref());
+        // Release source staging budget before synchronous mip landing so another
+        // queued read can enter staging without waiting on GPU upload scheduling.
+        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+            let mut lanes = scheduler.lock();
+            lanes.release_staging(&mut job);
+            if std::mem::take(&mut lanes.starved) {
+                scheduler.work.notify_all();
+            }
+        }
+        // A read into a mip handle's transient buffer: its bytes are in
+        // (or failed), and the buffer it completes is detiled and its copy
+        // queued here, before the status entry after it is written
+        // (`Lanes::finish`): a view the title writes after the status never
+        // names a level whose copy is not queued. Its hold on the buffer's
+        // memory goes with it.
+        if let Some(into) = job.into.take() {
+            larp_gpu::mips::landed(into, result.is_ok());
+        }
+        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        lanes = scheduler.lock();
+        lanes.finish(&job, result.map(drop));
+        if std::mem::take(&mut lanes.starved) {
+            scheduler.work.notify_all();
+        }
+        scheduler.finished.notify_all();
+    }
+}
+
+/// [`work`]'s loop with `LARP_DSTORAGE_MERGE=1`: a start may take several
+/// reads that continue each other in one file; their span comes off the disk
+/// in one read, on the first of them that reads the disk ([`read_from`]).
+fn work_merged(scheduler: &'static Scheduler) {
+    let mut lanes = scheduler.lock();
+    loop {
+        let Some(jobs) = lanes.start_with(true) else {
+            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            continue;
+        };
+        drop(lanes);
+        plan_span(&jobs);
         for mut job in jobs {
             run_job(scheduler, &mut job);
         }
@@ -882,12 +962,6 @@ impl Lanes {
         self.take_front(id)
     }
 
-    /// [`Self::start`], and with [`merges`] the reads behind it in its lane
-    /// that continue it in the same file.
-    fn start_merged(&mut self) -> Option<Vec<Job>> {
-        self.start_with(merges())
-    }
-
     /// [`Self::start`], and if `merge`, behind it the reads of the same lane
     /// that continue it in the same file ([`continues`]), up to [`MERGE_MAX`]
     /// bytes in all and while the staging buffer has room: one disk read
@@ -896,7 +970,8 @@ impl Lanes {
         let first = self.start()?;
         let id = first.lane;
         let mut jobs = vec![first];
-        if !merge {
+        // A start that bypassed a blocked winner takes one read, as before.
+        if !merge || self.blocked.is_some() {
             return Some(jobs);
         }
         loop {
@@ -904,8 +979,11 @@ impl Lanes {
             let Some((_, next, _, _)) = self.lanes.get(&id).and_then(|l| l.reads.front()) else {
                 break;
             };
-            let span = next.offset + u64::from(next.source_size) - jobs[0].request.offset;
-            if !continues(last, next) || span > MERGE_MAX || self.staged + staging_bytes(next) > self.staging {
+            if !continues(last, next) {
+                break;
+            }
+            let span = (next.offset + u64::from(next.source_size)).saturating_sub(jobs[0].request.offset);
+            if span > MERGE_MAX || self.staged.saturating_add(staging_bytes(next)) > self.staging {
                 break;
             }
             let Some(job) = self.take_front(id) else {
@@ -1627,17 +1705,18 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    // A merged read's span holding these bytes ([`read_span`]).
-    let from_span = SPAN.with_borrow(|span| {
-        let (file, start, bytes) = span.as_ref()?;
-        let at = usize::try_from(request.offset.checked_sub(*start)?).ok()?;
-        let piece = bytes.get(at..at.checked_add(out.len())?)?;
-        (*file == request.source as usize).then(|| out.copy_from_slice(piece))
-    });
-    if from_span.is_some() {
+    // `LARP_DSTORAGE_MERGE=1`: a merged start's span holding these bytes.
+    if merges() && from_span(request, out).is_some() {
         return Ok(());
     }
-    MERGED[2].fetch_add(1, Ordering::Relaxed);
+    read_file(request, out)
+}
+
+/// Reads `out` from the request's file at its offset.
+fn read_file(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+    if merges() {
+        MERGED[2].fetch_add(1, Ordering::Relaxed);
+    }
     // SAFETY: a file object we created; `QueuedRequest` holds a reference on
     // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
@@ -2138,11 +2217,51 @@ mod queue_tests {
     #[test]
     fn a_request_inside_a_merged_span_gets_exactly_its_own_bytes() {
         let span: Vec<u8> = (0..=255).collect();
-        SPAN.set(Some((FILE_A, 1000, span)));
+        SPAN.set(Some(Span { file: FILE_A, start: 1000, len: 256, bytes: Some(Ok(span)) }));
         let mut out = [0u8; 8];
-        assert_eq!(read_from(&file_read(FILE_A, 1016, 8), &mut out), Ok(()));
+        assert_eq!(from_span(&file_read(FILE_A, 1016, 8), &mut out), Some(()));
         SPAN.set(None);
         assert_eq!(out.as_slice(), (16..24).collect::<Vec<u8>>().as_slice());
+    }
+
+    #[test]
+    fn a_span_holds_only_its_own_files_bytes_inside_it() {
+        let span = Span { file: FILE_A, start: 1000, len: 256, bytes: None };
+        assert_eq!(span_offset(&span, FILE_A, 1000, 256), Some(0));
+        assert_eq!(span_offset(&span, FILE_A, 1250, 6), Some(250));
+        assert_eq!(span_offset(&span, FILE_B, 1016, 8), None, "another file");
+        assert_eq!(span_offset(&span, FILE_A, 999, 8), None, "before it");
+        assert_eq!(span_offset(&span, FILE_A, 1250, 7), None, "past its end");
+        assert_eq!(span_offset(&span, FILE_A, u64::MAX, 8), None, "no overflow");
+    }
+
+    #[test]
+    fn a_span_whose_read_failed_serves_nothing() {
+        SPAN.set(Some(Span { file: FILE_A, start: 0, len: 256, bytes: Some(Err(())) }));
+        let mut out = [0u8; 8];
+        assert_eq!(from_span(&file_read(FILE_A, 16, 8), &mut out), None);
+        SPAN.set(None);
+    }
+
+    #[test]
+    fn a_merged_start_stops_at_a_read_behind_it_in_the_file_without_overflow() {
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(1, 8));
+        push_request(&mut lanes, 1, file_read(FILE_A, 1 << 20, READ_BYTES));
+        push_request(&mut lanes, 1, file_read(FILE_A, 0, READ_BYTES));
+        assert_eq!(lanes.start_with(true).expect("reads queued").len(), 1);
+    }
+
+    #[test]
+    fn reads_with_no_file_object_or_other_options_do_not_continue() {
+        let last = file_read(FILE_A, 0, READ_BYTES);
+        let next = u64::from(READ_BYTES);
+        let mut no_file = file_read(FILE_A, next, READ_BYTES);
+        no_file.source = std::ptr::null();
+        assert!(!continues(&last, &no_file));
+        let mut other = file_read(FILE_A, next, READ_BYTES);
+        other.options |= 1 << 23;
+        assert!(!continues(&last, &other));
     }
 
     #[test]
