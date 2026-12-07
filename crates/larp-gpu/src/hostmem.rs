@@ -380,6 +380,15 @@ static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 static PASS_UNSAID: AtomicBool = AtomicBool::new(false);
 
+/// `LARP_MEMORY_LINE=1`: the account's line is written at info level, so a
+/// release build's log has it (release logs stop at info), with the
+/// process's private bytes: for reports of a session that slows down as it
+/// goes on. Off by default; without it the line is debug, as before.
+pub(crate) fn memory_line() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MEMORY_LINE").is_some_and(|v| v == "1"))
+}
+
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`] at debug, and at info, in every build, while the card's use
 /// is over its budget: at once when it passes it, then every [`EVERY`]
@@ -402,7 +411,8 @@ pub(crate) fn second() {
     } else {
         OVER.store(over, Ordering::Relaxed);
     }
-    if !wanted(over, tracing::enabled!(tracing::Level::DEBUG), now, WRITTEN.load(Ordering::Relaxed)) {
+    let debug = tracing::enabled!(tracing::Level::DEBUG) || memory_line();
+    if !wanted(over, debug, now, WRITTEN.load(Ordering::Relaxed)) {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
@@ -513,7 +523,9 @@ fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     ));
-    if over {
+    if memory_line() {
+        tracing::info!(process_private_mb = crate::host::private_bytes() >> 20, "{text}");
+    } else if over {
         tracing::info!("{text}");
     } else {
         tracing::debug!("{text}");
