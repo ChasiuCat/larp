@@ -480,8 +480,13 @@ const MERGE_GAP: u64 = 64 << 10;
 /// compressed; not memory, not into pages, no other option), `next` starting at most [`MERGE_GAP`] past where `last` ends.
 fn continues(last: &Request, next: &Request) -> bool {
     let from_file = |r: &Request| r.options & !(ZLIB | BCPACK) == 0 && !r.source.is_null();
-    let end = last.offset + u64::from(last.source_size);
-    from_file(last) && from_file(next) && last.source == next.source && (end..=end + MERGE_GAP).contains(&next.offset)
+    if !(from_file(last) && from_file(next) && last.source == next.source) {
+        return false;
+    }
+    let Some(end) = last.offset.checked_add(u64::from(last.source_size)) else {
+        return false;
+    };
+    (end..=end.saturating_add(MERGE_GAP)).contains(&next.offset)
 }
 
 /// `LARP_DSTORAGE_MERGE=1`: reads of a lane that continue each other in one
@@ -786,7 +791,8 @@ fn work(scheduler: &'static Scheduler) {
         );
     }
     // `LARP_DSTORAGE_MERGE=1`: its own loop; without it, the loop below is
-    // the one from before the switch, unchanged.
+    // the one from before the switch, unchanged. Its steps per job are also
+    // in [`run_job`]: change both together.
     if merges() {
         return work_merged(scheduler);
     }
@@ -847,7 +853,8 @@ fn work_merged(scheduler: &'static Scheduler) {
     }
 }
 
-/// Runs one started job and finishes it.
+/// Runs one started job and finishes it ([`work_merged`]). The same steps as
+/// [`work`]'s own loop, which stays as it was: change both together.
 fn run_job(scheduler: &'static Scheduler, job: &mut Job) {
     {
         stats::started(job.queued);
@@ -965,7 +972,7 @@ impl Lanes {
     /// [`Self::start`], and if `merge`, behind it the reads of the same lane
     /// that continue it in the same file ([`continues`]), up to [`MERGE_MAX`]
     /// bytes in all and while the staging buffer has room: one disk read
-    /// serves them all ([`read_span`]). Each is still a job of its own.
+    /// serves them all ([`plan_span`]). Each is still a job of its own.
     fn start_with(&mut self, merge: bool) -> Option<Vec<Job>> {
         let first = self.start()?;
         let id = first.lane;

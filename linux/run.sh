@@ -276,9 +276,10 @@ esac
 # container's writable paths), at most 16 GB and at most half the free space
 # there (Mesa does not check the disk). Steam sets its own (shadercache/<id>,
 # 5G) for whatever it launches, a non-Steam shortcut too: those are replaced;
-# values you set yourself are kept, and LARP_MESA_CACHE=0 leaves Mesa alone.
+# values you set yourself are kept. Opt-in (LARP_MESA_CACHE=1): the first
+# session with it fills the new folder, so nothing changes unless asked.
 # From PhialsBasement/larp-linux f9542609.
-if [[ "$GPU_VENDOR" != nvidia && "${LARP_MESA_CACHE:-1}" != 0 ]]; then
+if [[ "$GPU_VENDOR" != nvidia && "${LARP_MESA_CACHE:-0}" == 1 ]]; then
   if [[ "${MESA_SHADER_CACHE_DIR:-}" == */shadercache/* ]]; then
     unset MESA_SHADER_CACHE_DIR MESA_SHADER_CACHE_MAX_SIZE MESA_DISK_CACHE_SINGLE_FILE
   fi
