@@ -533,3 +533,15 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn warming_passes_over_graphics_blobs_unless_warm_blobs_is_asked() {
+    // Graphics pipeline with a blob on disk while warming: passed over by default.
+    assert!(passes_over(true, "graphics", || true, || false));
+    // LARP_WARM_BLOBS=1: created from its blob.
+    assert!(!passes_over(true, "graphics", || true, || true));
+    // Compute, no blob, or not warming: always created.
+    assert!(!passes_over(true, "compute", || true, || false));
+    assert!(!passes_over(true, "graphics", || false, || false));
+    assert!(!passes_over(false, "graphics", || true, || false));
+}

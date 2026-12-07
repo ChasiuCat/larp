@@ -269,6 +269,17 @@ case "$GPU_VENDOR" in
     ;;
 esac
 
+# Mesa (RADV, ANV): vkd3d-proton's pipeline blobs leave the compiled code to
+# Mesa's own disk cache, whose 1 GB default holds a fraction of the title's
+# ~95,000 pipelines; an evicted one compiles again at its first draw (a freeze
+# when an effect first shows). It goes beside larp's cache (inside the
+# container's writable paths), up to 32 GB: Mesa uses only what it needs.
+# From PhialsBasement/larp-linux f9542609.
+if [[ "$GPU_VENDOR" != nvidia ]]; then
+  export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$LARP_LINUX_CACHE/mesa-shader-cache}"
+  export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-32G}"
+fi
+
 PV_RW="$(larp_collect_pv_paths \
   "$REPO_ROOT" \
   "$GAME_DIR" \
@@ -302,6 +313,8 @@ PRESSURE_VESSEL_FILESYSTEMS_RW=${PRESSURE_VESSEL_FILESYSTEMS_RW:-}
 LARP_CACHE_DIR:               $LARP_CACHE_DIR
 LARP_DATA_DIR:                $LARP_DATA_DIR
 LARP_SHADER_REPLACE:          ${LARP_SHADER_REPLACE:-}
+MESA_SHADER_CACHE_DIR:        ${MESA_SHADER_CACHE_DIR:-}
+MESA_SHADER_CACHE_MAX_SIZE:   ${MESA_SHADER_CACHE_MAX_SIZE:-}
 LARP_DLSS_PATH:               ${LARP_DLSS_PATH:-}
 LARP_UPSCALER:                ${LARP_UPSCALER:-}
 LARP_UPSCALER_SCALE:          ${LARP_UPSCALER_SCALE:-}
@@ -319,6 +332,7 @@ EOF
 fi
 
 mkdir -p "$(dirname "$LARP_LINUX_LOG")" "$LARP_LINUX_DATA/data" "$LARP_LINUX_CACHE/gl-shader-cache"
+if [[ -n "${MESA_SHADER_CACHE_DIR:-}" ]]; then mkdir -p "$MESA_SHADER_CACHE_DIR"; fi
 : > "$LARP_LINUX_LOG"
 
 BATCH_ARGS=()

@@ -684,6 +684,30 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// a draw asked for meanwhile, and that is made after all, is not counted.
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
+/// `LARP_WARM_BLOBS=1`: the start's warming creates graphics pipelines from
+/// their blobs too, rather than passing them over. Where a blob holds no
+/// driver code (vkd3d-proton on RADV leaves that to Mesa's disk cache), the
+/// first draw with a passed-over pipeline compiles it, seconds for an
+/// effect's few; created here, they compile at the start and fill the
+/// driver's cache for later runs. Off by default. Port of
+/// PhialsBasement/larp-linux f9542609.
+fn warms_from_blobs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_WARM_BLOBS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("pipelines: warming creates graphics pipelines from their blobs too (LARP_WARM_BLOBS=1)");
+        }
+        on
+    })
+}
+
+/// Whether the start's warming passes a pipeline over: a graphics one whose
+/// blob is on disk, unless `warm_blobs` (`LARP_WARM_BLOBS=1`).
+fn passes_over(warming: bool, kind: &str, on_disk: impl FnOnce() -> bool, warm_blobs: impl FnOnce() -> bool) -> bool {
+    warming && kind != "compute" && on_disk() && !warm_blobs()
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
@@ -703,7 +727,7 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
+    if passes_over(WARMING.get().0, kind, || store.is_some_and(|store| store.on_disk(name)), warms_from_blobs) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
