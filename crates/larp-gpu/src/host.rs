@@ -3302,6 +3302,7 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        crate::vramtrace::set_adapter(adapter.as_ref());
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
         // `LARP_HOST_FLOAT` only acts there too.
@@ -15419,6 +15420,7 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (now, 0, drawn);
+        crate::vramtrace::second();
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
@@ -18848,7 +18850,7 @@ impl Host {
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let made = crate::vramtrace::traced(crate::vramtrace::Site::Heap, || unsafe { self.device.CreateHeap(&desc, &mut heap) });
         let heap = match made.ok().and(heap) {
             Some(heap) => heap,
             None => {

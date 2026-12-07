@@ -301,7 +301,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     memory("right before the upscaler's FidelityFX context is made");
     // SAFETY: the runtime's call with a chain of our descriptions, alive
     // for the call.
-    let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    let result = crate::vramtrace::traced(crate::vramtrace::Site::Ffx, || unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) });
     memory("right after the upscaler's FidelityFX context is made");
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);

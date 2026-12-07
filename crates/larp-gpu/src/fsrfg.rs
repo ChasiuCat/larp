@@ -290,7 +290,7 @@ impl Context {
             let mut h: ffx::Context = std::ptr::null_mut();
             // SAFETY: a chain of descriptions that live until the call returns;
             // no allocation callbacks.
-            let result = unsafe { (api.create)(&mut h, &mut desc.header, std::ptr::null()) };
+            let result = crate::vramtrace::traced(crate::vramtrace::Site::Ffx, || unsafe { (api.create)(&mut h, &mut desc.header, std::ptr::null()) });
             backend.header.next = std::ptr::null_mut();
             if result != OK || h.is_null() {
                 Err(format!("the context could not be made (FidelityFX {result})"))

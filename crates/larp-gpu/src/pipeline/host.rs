@@ -885,9 +885,9 @@ impl HostPipeline {
                 "compute",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |cached| unsafe {
+                |cached| crate::vramtrace::traced(crate::vramtrace::Site::ComputePipeline, || unsafe {
                     host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
-                },
+                }),
             );
             let pso = match made {
                 Ok(pso) => pso,
@@ -1034,9 +1034,9 @@ impl HostPipeline {
                 "graphics",
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
-                |cached| unsafe {
+                |cached| crate::vramtrace::traced(crate::vramtrace::Site::GraphicsPipeline, || unsafe {
                     host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
-                },
+                }),
             )
         };
         // Before the host compiles it: a crash in the driver's compiler
@@ -1185,7 +1185,7 @@ fn stream_pipeline<S>(
     super::blobs::pipeline(
         name,
         kind,
-        |cached| match cached {
+        |cached| crate::vramtrace::traced(crate::vramtrace::Site::StreamPipeline, || match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
             None => unsafe { device.CreatePipelineState(&desc) },
             Some(_) => {
@@ -1202,7 +1202,7 @@ fn stream_pipeline<S>(
                 // SAFETY: as above; the cached blob outlives the call.
                 unsafe { device.CreatePipelineState(&desc) }
             }
-        },
+        }),
     )
 }
 

@@ -136,6 +136,7 @@ mod stall;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
+mod vramtrace;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
