@@ -273,11 +273,24 @@ esac
 # Mesa's own disk cache, whose 1 GB default holds a fraction of the title's
 # ~95,000 pipelines; an evicted one compiles again at its first draw (a freeze
 # when an effect first shows). It goes beside larp's cache (inside the
-# container's writable paths), up to 32 GB: Mesa uses only what it needs.
+# container's writable paths), at most 16 GB and at most half the free space
+# there (Mesa does not check the disk). Steam sets its own (shadercache/<id>,
+# 5G) for whatever it launches, a non-Steam shortcut too: those are replaced;
+# values you set yourself are kept, and LARP_MESA_CACHE=0 leaves Mesa alone.
 # From PhialsBasement/larp-linux f9542609.
-if [[ "$GPU_VENDOR" != nvidia ]]; then
+if [[ "$GPU_VENDOR" != nvidia && "${LARP_MESA_CACHE:-1}" != 0 ]]; then
+  if [[ "${MESA_SHADER_CACHE_DIR:-}" == */shadercache/* ]]; then
+    unset MESA_SHADER_CACHE_DIR MESA_SHADER_CACHE_MAX_SIZE MESA_DISK_CACHE_SINGLE_FILE
+  fi
+  if [[ -z "${MESA_SHADER_CACHE_MAX_SIZE:-}" ]]; then
+    mkdir -p "$LARP_LINUX_CACHE"
+    mesa_free_gb="$(df -Pk "$LARP_LINUX_CACHE" 2>/dev/null | awk 'NR == 2 { print int($4 / 1048576) }')"
+    mesa_gb=$(( ${mesa_free_gb:-2} / 2 ))
+    (( mesa_gb > 16 )) && mesa_gb=16
+    (( mesa_gb < 1 )) && mesa_gb=1
+    export MESA_SHADER_CACHE_MAX_SIZE="${mesa_gb}G"
+  fi
   export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$LARP_LINUX_CACHE/mesa-shader-cache}"
-  export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-32G}"
 fi
 
 PV_RW="$(larp_collect_pv_paths \
