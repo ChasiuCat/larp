@@ -66,10 +66,12 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Native SM 6.2 16-bit float (`half`) lowering where the host supports it.
+pub const NATIVE_F16: u32 = 1024;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST;
+pub const ALL: u32 = MODULE | FIRST | NATIVE_F16;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -79,6 +81,8 @@ pub(crate) struct Usage {
     pub wave_ops: bool,
     /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
+    /// Native SM 6.2 16-bit integer or half-float values (`half` or `i16`).
+    pub native_16bit: bool,
     /// A typed load of several components from a UAV.
     pub typed_uav_loads: bool,
     /// A handle from the view heap.
@@ -385,6 +389,28 @@ fn signed(bits: u32, x: u64) -> i64 {
     }
 }
 
+/// Decodes IEEE-754 binary16 bits into `f32` (preserving Inf/NaN classification).
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let shift = mant.leading_zeros() - 21;
+            let e = 127 - 14 - shift;
+            let m = (mant << (shift + 13)) & 0x7F_FFFF;
+            sign | (e << 23) | m
+        }
+    } else if exp == 0x1F {
+        sign | 0x7F80_0000 | (mant << 13) | u32::from(mant != 0)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
+}
+
 /// What `v` stands for after the replacements so far.
 fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
@@ -664,12 +690,15 @@ impl Module {
             return false;
         };
         let to_float = matches!(to_ty, TypeDef::Float);
+        let to_half = matches!(to_ty, TypeDef::Half);
         match self.consts.get(c as usize).map(|(_, k)| k) {
             Some(Const::Int(bits)) if to_float && self.int_bits(from) == Some(32) => {
                 let b32 = *bits as u32;
                 !((b32 & 0x7fc0_0000) == 0x7f80_0000 && (b32 & 0x003f_ffff) != 0)
             }
+            Some(Const::Int(_)) if to_half && self.int_bits(from) == Some(16) => true,
             Some(Const::Float(_)) if self.int_bits(to) == Some(32) => true,
+            Some(Const::Half(_)) if self.int_bits(to) == Some(16) => true,
             Some(Const::Undef) => true,
             _ => false,
         }
@@ -690,7 +719,9 @@ impl Module {
     /// rejecting signaling-NaN integer bit patterns into `f32`.
     fn const_bitcast(&mut self, v: V, from: Ty, to: Ty) -> Option<V> {
         let V::Const(c) = v else { return None };
-        let to_float = matches!(self.types.get(to.0 as usize)?, TypeDef::Float);
+        let to_ty = self.types.get(to.0 as usize)?;
+        let to_float = matches!(to_ty, TypeDef::Float);
+        let to_half = matches!(to_ty, TypeDef::Half);
         match self.consts.get(c as usize)?.1 {
             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                 let b32 = bits as u32;
@@ -699,9 +730,13 @@ impl Module {
                 }
                 Some(self.f32(b32))
             }
+            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                Some(self.f16(bits as u16))
+            }
             Const::Float(bits) if self.int_bits(to) == Some(32) => {
                 Some(self.int_const(to, i64::from(bits as i32)))
             }
+            Const::Half(bits) if self.int_bits(to) == Some(16) => Some(self.i16(bits)),
             Const::Undef => Some(self.undef(to)),
             _ => None,
         }
@@ -792,12 +827,11 @@ impl Module {
                 let (V::Const(x), V::Const(y)) = (a, b) else {
                     return None;
                 };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
+                let (x, y) = match (&self.consts[x as usize].1, &self.consts[y as usize].1) {
+                    (Const::Float(x), Const::Float(y)) => (f32::from_bits(*x), f32::from_bits(*y)),
+                    (Const::Half(x), Const::Half(y)) => (f16_to_f32(*x), f16_to_f32(*y)),
+                    _ => return None,
                 };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
                 let unordered = x.is_nan() || y.is_nan();
                 // Bits 0-2 of a predicate: equal, greater, less; bit 3:
                 // or unordered.
@@ -2025,6 +2059,7 @@ impl Module {
             };
             call_kind.push(kind);
         }
+        let native16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
@@ -2054,7 +2089,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_16bit |= native16(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let ot = self.type_of(v);
+                    u.int64 |= wide(ot);
+                    u.native_16bit |= native16(ot);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -3810,5 +3850,66 @@ mod tests {
             consts_before,
             "failed select-bitcast fold must not leak first-arm f32 constant"
         );
+    }
+
+    #[test]
+    fn folds_half_i16_bitcasts_and_half_compares() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i16t = m.int(16);
+        let f16t = m.half();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let sink_ty = m.func_ty(void, vec![f16t, i16t, i1t, i1t, i1t]);
+        let sink = m.function("test.sink", sink_ty, None, false);
+
+        let b = m.new_block();
+        let one_i16 = m.i16(0x3C00);
+        let two_h = m.f16(0x4000);
+        let nan_h = m.f16(0x7E00);
+        let one_h = m.f16(0x3C00);
+        let sub_h = m.f16(0x0001);
+        let zero_h = m.f16(0x0000);
+        let h_from_i = m.cast(b, Cast::Bitcast, one_i16, f16t);
+        let i_from_h = m.cast(b, Cast::Bitcast, two_h, i16t);
+        let lt = m.cmp(b, pred::OLT, one_h, two_h);
+        let nan_ord = m.cmp(b, pred::ORD, nan_h, two_h);
+        let sub_gt = m.cmp(b, pred::OGT, sub_h, zero_h);
+        m.call(b, sink, vec![h_from_i, i_from_h, lt, nan_ord, sub_gt]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD | DEAD);
+        let Some(sink_call) = m.blocks[b].body.iter().copied().find(|&i| {
+            matches!(&m.insts[i as usize].op, Op::Call(_, args) if args.len() == 5)
+        }) else {
+            panic!("missing sink call");
+        };
+        let Op::Call(_, args) = &m.insts[sink_call as usize].op else {
+            unreachable!();
+        };
+        let args = args.clone();
+        assert_eq!(args[0], m.f16(0x3C00));
+        assert_eq!(args[1], m.i16(0x4000));
+        assert_eq!(args[2], m.bool(true));
+        assert_eq!(args[3], m.bool(false));
+        assert_eq!(args[4], m.bool(true));
+    }
+
+    #[test]
+    fn tracks_native_16bit_usage_and_clears_when_dead() {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let a = m.f16(0x3C00);
+        let c = m.f16(0x4000);
+        let _dead = m.bin(b, Bin::Add, a, c);
+        m.terminate(b, Term::Ret);
+
+        assert!(m.usage().native_16bit);
+        m.optimise(DEAD);
+        assert!(!m.usage().native_16bit);
     }
 }
