@@ -23,7 +23,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("frame", "frame counters, pacing, and present hooks"),
     ("heapfeed", "runtime descriptor copy batching into GPU heaps"),
     ("heaps", "descriptor heap allocation pools, not descriptor limits in translation"),
-    ("host", "calls `set_host_max_wave` once at init (captured via `host_uses_wave32()` in `translation_settings()`) and exposes adapter/driver queries (`mesh_shaders()`, `depth_bounds()`, `is_amd()`) captured via `dir`, `driver`, and `blackwell` in `Parts`"),
+    ("host", "calls `set_host_max_wave` once at init (captured via `host_uses_wave32()` in `translation_settings()`) and exposes adapter/driver/capability queries (`nvidia_driver_version()`, `is_nvidia_blackwell()`, `mesh_shaders()`, `depth_bounds()`, `is_amd()`) captured directly in `Parts`"),
     ("hostmem", "host-visible upload memory allocator"),
     ("hud_layout", "UI HUD overlay layout metadata"),
     ("hudless", "HUD-less frame capture output routing"),
