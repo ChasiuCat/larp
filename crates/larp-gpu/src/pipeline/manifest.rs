@@ -6,8 +6,8 @@
 //!
 //! A blob's name is a hash of the host description, which follows from the
 //! title pipeline's key only for one build of everything between them: the
-//! executable (translator, root signatures, the host's description of the
-//! state), the translation's settings ([`translation_settings`]), the
+//! translator and pipeline sources ([`PIPELINE_SOURCES`]), the translation's
+//! settings ([`translation_settings`]), the
 //! shader replacements, the driver, the static samplers' places
 //! (`super::samplers`), the host's D3D12 runtime and the environment's
 //! switches. The file holds a hash of all of them ([`Parts`]); a file of
@@ -190,9 +190,11 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
     loaded.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Reads the manifest of this build, if it is on (`make::listed`, before
-/// the listed pipelines are queued; until then every pipeline is made as
-/// without one). Hashes the executable, on the calling thread.
+/// Reads the manifest of this build beside the blobs, when on (`make::listed`, before
+/// the first pipeline is made; `LARP_WARM_MANIFEST`).
+///
+/// Nothing else waits on disk I/O until it reads the manifest first (by the time a device is
+/// created, this load runs on the calling thread).
 pub(crate) fn load() {
     if MANIFEST.get().is_some() {
         return;
@@ -207,7 +209,7 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
+    let identity = identity_now(dir);
     let path = dir.join(FILE);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
@@ -413,18 +415,54 @@ fn to_hex(bytes: &[u8; 16]) -> String {
     })
 }
 
+/// The `larp-gpu` source files that determine pipeline descriptions, root
+/// signatures, descriptor/sampler heap limits, shader replacement/caching, and
+/// blob names. Tested in `tests/pipeline_sources.rs` against `pipeline/` and
+/// `descriptor/` files and `crate::` imports.
+pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
+    ("bvh.rs", include_str!("../bvh.rs")),
+    ("byteviews.rs", include_str!("../byteviews.rs")),
+    ("descriptor.rs", include_str!("../descriptor.rs")),
+    ("descriptor/host.rs", include_str!("../descriptor/host.rs")),
+    ("descriptor/host/stripes.rs", include_str!("../descriptor/host/stripes.rs")),
+    ("descriptor/stage.rs", include_str!("../descriptor/stage.rs")),
+    ("draw.rs", include_str!("../draw.rs")),
+    ("formatviews.rs", include_str!("../formatviews.rs")),
+    ("halves.rs", include_str!("../halves.rs")),
+    ("indirect.rs", include_str!("../indirect.rs")),
+    ("nullviews.rs", include_str!("../nullviews.rs")),
+    ("pipeline.rs", include_str!("../pipeline.rs")),
+    ("pipeline/blobs.rs", include_str!("blobs.rs")),
+    ("pipeline/created.rs", include_str!("created.rs")),
+    ("pipeline/host.rs", include_str!("host.rs")),
+    ("pipeline/known.rs", include_str!("known.rs")),
+    ("pipeline/make.rs", include_str!("make.rs")),
+    ("pipeline/manifest.rs", include_str!("manifest.rs")),
+    ("pipeline/samplers.rs", include_str!("samplers.rs")),
+    ("primitive.rs", include_str!("../primitive.rs")),
+    ("resource.rs", include_str!("../resource.rs")),
+    ("root.rs", include_str!("../root.rs")),
+    ("rootsize.rs", include_str!("../rootsize.rs")),
+    ("rt.rs", include_str!("../rt.rs")),
+    ("sampler.rs", include_str!("../sampler.rs")),
+    ("shader_cache.rs", include_str!("../shader_cache.rs")),
+    ("shader_replace.rs", include_str!("../shader_replace.rs")),
+    ("signature.rs", include_str!("../signature.rs")),
+];
+
 /// What a blob's name follows from, beyond the title pipeline's key.
 #[derive(Clone)]
 struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
-    /// The executable's hash: the translator, the host's description of a
-    /// pipeline and every other compiled part.
-    exe: [u8; 32],
+    /// Digest of `larp-shader` translator/data sources, `PIPELINE_SOURCES`,
+    /// and the package version.
+    sources: [u8; 32],
     /// The translation's settings ([`translation_settings`]); its sources
-    /// are in [`Parts::exe`].
+    /// and the package version are in [`Parts::sources`].
     translation: [u8; 32],
     diagnostics: bool,
+    sites_counted: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
     replacements: [u8; 32],
     /// The NVIDIA driver's version and whether the GPU is a Blackwell
@@ -450,9 +488,10 @@ impl Parts {
         };
         part(VERSION);
         part(&self.dir);
-        part(&self.exe);
+        part(&self.sources);
         part(&self.translation);
         part(&[u8::from(self.diagnostics)]);
+        part(&[u8::from(self.sites_counted)]);
         part(&self.replacements);
         let mut driver = vec![u8::from(self.driver.is_some())];
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
@@ -471,21 +510,15 @@ impl Parts {
     }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
-        }
-    };
+/// This run's identity.
+fn identity_now(dir: &Path) -> [u8; IDENTITY] {
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
-        exe,
+        sources: *source_digest(),
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
+        sites_counted: larp_shader::emit::sites::counted(),
         replacements: crate::shader_replace::identity(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
@@ -494,7 +527,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
-    Some(parts.identity())
+    parts.identity()
 }
 
 /// The settings a translation runs with, as the shader cache's identity
@@ -508,9 +541,8 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
-/// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file are in the executable's hash
-/// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
+/// whatever their prefix, so none is left to [`blob_env`]; the shader and
+/// pipeline sources plus package version live in [`Parts::sources`].
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
     translation_settings_for(larp_shader::emit::host_float_bits())
@@ -551,11 +583,43 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(*hash.finalize().as_bytes())
+fn feed_normalized_lf(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    let crlf = bytes.windows(2).filter(|w| w == b"\r\n").count();
+    hash.update(&((bytes.len() - crlf) as u64).to_le_bytes());
+    let mut i = 0;
+    let mut seg_start = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
+            if i > seg_start {
+                hash.update(&bytes[seg_start..i]);
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    if seg_start < bytes.len() {
+        hash.update(&bytes[seg_start..]);
+    }
+}
+
+fn source_digest() -> &'static [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    DIGEST.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        feed_normalized_lf(&mut hash, b"larp-warm-manifest-sources-v1");
+        feed_normalized_lf(&mut hash, env!("CARGO_PKG_VERSION").as_bytes());
+        let shader = larp_shader::manifest_sources();
+        feed_normalized_lf(&mut hash, &(shader.len() as u64).to_le_bytes());
+        for src in shader {
+            feed_normalized_lf(&mut hash, src.as_bytes());
+        }
+        feed_normalized_lf(&mut hash, &(PIPELINE_SOURCES.len() as u64).to_le_bytes());
+        for (path, text) in PIPELINE_SOURCES {
+            feed_normalized_lf(&mut hash, path.as_bytes());
+            feed_normalized_lf(&mut hash, text.as_bytes());
+        }
+        *hash.finalize().as_bytes()
+    })
 }
 
 /// The loaded module `name`: its path and the bytes of its file, or that it
@@ -631,9 +695,10 @@ mod tests {
     fn parts() -> Parts {
         Parts {
             dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
-            exe: [1; 32],
+            sources: [1; 32],
             translation: [2; 32],
             diagnostics: false,
+            sites_counted: false,
             replacements: [3; 32],
             driver: Some(61664),
             blackwell: false,
@@ -683,11 +748,12 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 15] = [
+        let flips: [(&str, Flip); 16] = [
             ("dir", |p| p.dir.push(b'2')),
-            ("exe", |p| p.exe[31] ^= 1),
+            ("sources", |p| p.sources[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("diagnostics", |p| p.diagnostics = true),
+            ("sites counted", |p| p.sites_counted = true),
             ("replacements", |p| p.replacements[5] ^= 1),
             ("driver version", |p| p.driver = Some(61665)),
             ("driver unknown", |p| p.driver = None),
@@ -977,8 +1043,26 @@ mod tests {
             assert_eq!(mode(on), Mode::On, "{on:?}");
         }
         // Not one of the words: warned of, and on.
+        assert_eq!(mode(Some("1")), Mode::On);
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn source_digest_is_deterministic_and_non_zero() {
+        let a = *source_digest();
+        let b = *source_digest();
+        assert_eq!(a, b);
+        assert_ne!(a, [0; 32]);
+    }
+
+    #[test]
+    fn source_digest_normalizes_crlf_to_lf() {
+        let mut h_lf = blake3::Hasher::new();
+        let mut h_crlf = blake3::Hasher::new();
+        feed_normalized_lf(&mut h_lf, b"fn f() {\n    let x = 1;\n}\n");
+        feed_normalized_lf(&mut h_crlf, b"fn f() {\r\n    let x = 1;\r\n}\r\n");
+        assert_eq!(h_lf.finalize().as_bytes(), h_crlf.finalize().as_bytes());
     }
 }
