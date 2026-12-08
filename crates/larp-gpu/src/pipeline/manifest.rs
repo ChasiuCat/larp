@@ -456,7 +456,7 @@ struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
     /// Digest of `larp-shader` translator/data sources, `PIPELINE_SOURCES`,
-    /// and the package version.
+    /// `Cargo.lock`, the package version, and the `rustc` version.
     sources: [u8; 32],
     /// The translation's settings ([`translation_settings`]); its sources
     /// and the package version are in [`Parts::sources`].
@@ -469,6 +469,11 @@ struct Parts {
     /// (they choose a replacement's variant).
     driver: Option<u32>,
     blackwell: bool,
+    /// Host GPU capabilities read by pipeline creation (`pipeline/host.rs`,
+    /// `pipeline/make.rs`) that alter PSO descriptions or pipeline selection.
+    mesh_shaders: bool,
+    depth_bounds: bool,
+    is_amd: bool,
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, as many of them as were
     /// placed, or unordered.
@@ -497,6 +502,9 @@ impl Parts {
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
         driver.push(u8::from(self.blackwell));
         part(&driver);
+        part(&[u8::from(self.mesh_shaders)]);
+        part(&[u8::from(self.depth_bounds)]);
+        part(&[u8::from(self.is_amd)]);
         part(&self.samplers);
         for module in &self.modules {
             part(module);
@@ -522,6 +530,9 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
         replacements: crate::shader_replace::identity(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
+        mesh_shaders: host.is_some_and(|h| h.mesh_shaders()),
+        depth_bounds: host.is_some_and(|h| h.depth_bounds()),
+        is_amd: host.is_some_and(|h| h.is_amd()),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
@@ -583,6 +594,11 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+fn feed_bytes(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    hash.update(&(bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
 fn feed_normalized_lf(hash: &mut blake3::Hasher, bytes: &[u8]) {
     let crlf = bytes.windows(2).filter(|w| w == b"\r\n").count();
     hash.update(&((bytes.len() - crlf) as u64).to_le_bytes());
@@ -606,16 +622,18 @@ fn source_digest() -> &'static [u8; 32] {
     static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
     DIGEST.get_or_init(|| {
         let mut hash = blake3::Hasher::new();
-        feed_normalized_lf(&mut hash, b"larp-warm-manifest-sources-v1");
-        feed_normalized_lf(&mut hash, env!("CARGO_PKG_VERSION").as_bytes());
+        feed_bytes(&mut hash, b"larp-warm-manifest-sources-v1");
+        feed_bytes(&mut hash, env!("CARGO_PKG_VERSION").as_bytes());
+        feed_bytes(&mut hash, env!("LARP_RUSTC_VERSION").as_bytes());
+        feed_normalized_lf(&mut hash, include_bytes!("../../../../Cargo.lock"));
         let shader = larp_shader::manifest_sources();
-        feed_normalized_lf(&mut hash, &(shader.len() as u64).to_le_bytes());
+        hash.update(&(shader.len() as u64).to_le_bytes());
         for src in shader {
             feed_normalized_lf(&mut hash, src.as_bytes());
         }
-        feed_normalized_lf(&mut hash, &(PIPELINE_SOURCES.len() as u64).to_le_bytes());
+        hash.update(&(PIPELINE_SOURCES.len() as u64).to_le_bytes());
         for (path, text) in PIPELINE_SOURCES {
-            feed_normalized_lf(&mut hash, path.as_bytes());
+            feed_bytes(&mut hash, path.as_bytes());
             feed_normalized_lf(&mut hash, text.as_bytes());
         }
         *hash.finalize().as_bytes()
@@ -702,6 +720,9 @@ mod tests {
             replacements: [3; 32],
             driver: Some(61664),
             blackwell: false,
+            mesh_shaders: false,
+            depth_bounds: false,
+            is_amd: false,
             samplers: b"title places".to_vec(),
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
@@ -748,7 +769,7 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 16] = [
+        let flips: [(&str, Flip); 19] = [
             ("dir", |p| p.dir.push(b'2')),
             ("sources", |p| p.sources[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
@@ -758,6 +779,9 @@ mod tests {
             ("driver version", |p| p.driver = Some(61665)),
             ("driver unknown", |p| p.driver = None),
             ("blackwell", |p| p.blackwell = true),
+            ("mesh shaders", |p| p.mesh_shaders = true),
+            ("depth bounds", |p| p.depth_bounds = true),
+            ("is amd", |p| p.is_amd = true),
             // The static samplers' places: part of the list, or no order kept.
             ("samplers in part", |p| {
                 p.samplers.extend(25u32.to_le_bytes())
@@ -1064,5 +1088,12 @@ mod tests {
         feed_normalized_lf(&mut h_lf, b"fn f() {\n    let x = 1;\n}\n");
         feed_normalized_lf(&mut h_crlf, b"fn f() {\r\n    let x = 1;\r\n}\r\n");
         assert_eq!(h_lf.finalize().as_bytes(), h_crlf.finalize().as_bytes());
+    }
+
+    #[test]
+    fn rustc_version_is_captured() {
+        let ver = env!("LARP_RUSTC_VERSION");
+        assert!(!ver.is_empty());
+        assert_ne!(ver, "unknown");
     }
 }
