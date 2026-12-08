@@ -64,6 +64,10 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Cached per-program rule & subsystem digest (`larp_shader::emit::rules_for`).
+    rules_digest: OnceLock<[u8; 32]>,
+    /// Cached per-shader replacement content digest (`crate::shader_replace::entry_identity`).
+    replace_identity: OnceLock<[u8; 32]>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +116,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                rules_digest: OnceLock::new(),
+                replace_identity: OnceLock::new(),
             })
         })
         .clone()
@@ -138,6 +144,16 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// Cached per-program rule & subsystem digest for warm-manifest scoping.
+    pub(crate) fn rules_digest(&self) -> &[u8; 32] {
+        self.rules_digest.get_or_init(|| larp_shader::emit::rules_for(&self.container))
+    }
+
+    /// Cached per-shader replacement identity for warm-manifest scoping.
+    pub(crate) fn replace_identity(&self) -> &[u8; 32] {
+        self.replace_identity.get_or_init(|| crate::shader_replace::entry_identity(self.stage, &self.hash))
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -380,6 +396,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        rules_digest: OnceLock::new(),
+        replace_identity: OnceLock::new(),
     }))
 }
 
