@@ -65,6 +65,12 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: count of composite `SLOT_STRIDES` selects/phis emitted.
+    #[cfg(test)]
+    pub(super) slot_word_composites_emitted: u32,
+    /// For tests: count of `SLOT_STRIDES` rawBufferLoad calls emitted.
+    #[cfg(test)]
+    pub(super) slot_word_loads_emitted: u32,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -494,6 +500,46 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
     false
 }
 
+/// Structural cache key for composite `SLOT_STRIDES` words (`Select`, `Lanes`,
+/// `Phi`, `LanePhi`), paired with the DXIL block where the `select` or `phi`
+/// resides (`self.cur` for selects, the join block for phis).
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SlotWordKey {
+    Loaded(Site, u8),
+    Select(Value, Vec<SlotWordKey>),
+    Lanes(Value, Vec<SlotWordKey>),
+    Phi(usize, Vec<SlotWordKey>),
+    LanePhi(usize, Vec<Option<SlotWordKey>>),
+    /// Back-reference to an already-visited join block on the active DFS stack.
+    BackRef(usize),
+}
+
+enum PendingSlotWordArgs {
+    Phi(Vec<Source>),
+    LanePhi(Vec<Option<Source>>),
+}
+
+enum PendingSlotWordArgsRef<'b> {
+    Phi(&'b [Source]),
+    LanePhi(&'b [Option<Source>]),
+}
+
+impl PendingSlotWordArgs {
+    fn as_ref(&self) -> PendingSlotWordArgsRef<'_> {
+        match self {
+            Self::Phi(args) => PendingSlotWordArgsRef::Phi(args),
+            Self::LanePhi(args) => PendingSlotWordArgsRef::LanePhi(args),
+        }
+    }
+}
+
+struct PendingSlotWord {
+    phi: V,
+    block: usize,
+    args: PendingSlotWordArgs,
+    depth: u32,
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -550,6 +596,20 @@ struct Lower<'a> {
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
+    /// Composite `SLOT_STRIDES` words (`Select`, `Lanes`, `Phi`, `LanePhi`),
+    /// keyed by the DXIL block where the `select` or `phi` resides and its
+    /// structural source key.
+    composite_strides: HashMap<(usize, SlotWordKey), V>,
+    /// Deferred `SLOT_STRIDES` phis waiting on not-yet-lowered predecessors
+    /// (such as loop back-edges), filled in [`Self::fill_phis`].
+    pending_slot_words: Vec<PendingSlotWord>,
+    /// Deferred `descriptor_phi` phis waiting on not-yet-lowered predecessors
+    /// (such as loop back-edges), filled in [`Self::fill_phis`].
+    pending_descriptor_phis: Vec<(V, usize, Vec<Source>, bool, u32)>,
+    #[cfg(test)]
+    slot_word_composites_emitted: u32,
+    #[cfg(test)]
+    slot_word_loads_emitted: u32,
     /// View shifts read from the host's table by heap slot
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
     shifts: HashMap<(usize, Site, u8), V>,
@@ -3106,6 +3166,13 @@ impl<'a> Lower<'a> {
             interps: &fixed.interps,
             handles: HashMap::new(),
             strides: HashMap::new(),
+            composite_strides: HashMap::new(),
+            pending_slot_words: Vec::new(),
+            pending_descriptor_phis: Vec::new(),
+            #[cfg(test)]
+            slot_word_composites_emitted: 0,
+            #[cfg(test)]
+            slot_word_loads_emitted: 0,
             shifts: HashMap::new(),
             constants: HashMap::new(),
             edges: HashMap::new(),
@@ -3899,7 +3966,9 @@ impl<'a> Lower<'a> {
         if !(self.pending_masks.is_empty()
             && self.made_phis.is_empty()
             && self.data_phis.is_empty()
-            && self.free_phis.is_empty())
+            && self.free_phis.is_empty()
+            && self.pending_slot_words.is_empty()
+            && self.pending_descriptor_phis.is_empty())
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
@@ -3928,6 +3997,10 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            slot_word_composites_emitted: self.slot_word_composites_emitted,
+            #[cfg(test)]
+            slot_word_loads_emitted: self.slot_word_loads_emitted,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -9899,18 +9972,38 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.select(self.cur, cond, set, clear))
     }
 
-    /// The heap index a descriptor phi picks. Each predecessor computes its
-    /// heap index at its end and the join picks one with a phi; a
-    /// predecessor whose descriptor is itself chosen by control flow (a
-    /// phi of an earlier join, which dominates it) gives that join's phi,
-    /// at most `depth` joins deep.
-    fn descriptor_phi(
+    fn descriptor_phi_valid(&self, block: usize, args: &[Source], depth: u32) -> bool {
+        if self.block[block].is_none() {
+            return false;
+        }
+        let mut any_pred = false;
+        for (&q, arg) in self.x.p.blocks[block].preds.iter().zip(args) {
+            if self.block[q].is_none() {
+                continue;
+            }
+            let ok = match arg {
+                Source::Loaded { .. } => true,
+                Source::Phi { block: inner, args: inner_args } if depth > 0 => {
+                    self.descriptor_phi_valid(*inner, inner_args, depth - 1)
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+            any_pred = true;
+        }
+        any_pred
+    }
+
+    fn fill_descriptor_phi(
         &mut self,
+        phi: V,
         block: usize,
         args: &[Source],
         sampler: bool,
         depth: u32,
-    ) -> Result<V, Why> {
+    ) -> Result<(), Why> {
         const WHY: Why = "a descriptor chosen by control flow";
         let p = self.x.p;
         let mut incoming = Vec::new();
@@ -9934,9 +10027,41 @@ impl<'a> Lower<'a> {
             };
             incoming.push((index, at));
         }
-        let join = self.block[block].ok_or(WHY)?;
-        let phi = self.s.m.phi(join, self.s.t.i32);
         self.s.m.set_phi(phi, incoming);
+        Ok(())
+    }
+
+    /// The heap index a descriptor phi picks. Each predecessor computes its
+    /// heap index at its end and the join picks one with a phi; a
+    /// predecessor whose descriptor is itself chosen by control flow (a
+    /// phi of an earlier join, which dominates it) gives that join's phi,
+    /// at most `depth` joins deep. Predecessors not yet lowered (such as loop
+    /// back-edges) are patched in [`Self::fill_phis`].
+    fn descriptor_phi(
+        &mut self,
+        block: usize,
+        args: &[Source],
+        sampler: bool,
+        depth: u32,
+    ) -> Result<V, Why> {
+        const WHY: Why = "a descriptor chosen by control flow";
+        let join = self.block[block].ok_or(WHY)?;
+        let p = self.x.p;
+        let pending = p.blocks[block]
+            .preds
+            .iter()
+            .any(|&q| self.block[q].is_some() && self.tail[q].is_none());
+        if pending {
+            if !self.descriptor_phi_valid(block, args, depth) {
+                return Err(WHY);
+            }
+            let phi = self.s.m.phi(join, self.s.t.i32);
+            self.pending_descriptor_phis
+                .push((phi, block, args.to_vec(), sampler, depth));
+            return Ok(phi);
+        }
+        let phi = self.s.m.phi(join, self.s.t.i32);
+        self.fill_descriptor_phi(phi, block, args, sampler, depth)?;
         Ok(phi)
     }
 
@@ -10020,27 +10145,90 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
-    /// The host's dword for the buffer view `src` names, if the program
-    /// picks it from the view heap: its stride and kind
-    /// ([`super::shader::SLOT_STRIDES`]), in the current block.
-    fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let Source::Loaded { load, first } = src else {
-            return Ok(None);
-        };
-        let heap = self
-            .scalar
-            .get(load)
+    fn is_heap_load(&self, load: Site) -> bool {
+        self.scalar
+            .get(&load)
             .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap);
-        if !heap {
-            return Ok(None);
+            .is_some_and(|p| p.root == RootType::ResourceHeap)
+    }
+
+    /// Validates that every reachable leaf of `src` within `depth` steps is a
+    /// `ResourceHeap` `Source::Loaded` descriptor (`Source::Fetched` is
+    /// excluded) whose enclosing joins are reachable, and returns its
+    /// structural cache key in a single pass. `visited` breaks cycles cleanly
+    /// for loop-carried joins; predecessors not yet lowered (`tail[q]` is
+    /// `None`) are permitted and patched in [`Self::fill_phis`].
+    fn slot_word_key(
+        &self,
+        src: &Source,
+        depth: u32,
+        visited: &mut HashSet<*const Source>,
+    ) -> Option<SlotWordKey> {
+        match src {
+            Source::Loaded { load, first } => {
+                self.is_heap_load(*load).then_some(SlotWordKey::Loaded(*load, *first))
+            }
+            Source::Select { scc, args } if depth > 0 && args.len() == 2 => {
+                let a = self.slot_word_key(&args[0], depth - 1, visited)?;
+                let b = self.slot_word_key(&args[1], depth - 1, visited)?;
+                Some(SlotWordKey::Select(*scc, vec![a, b]))
+            }
+            Source::Lanes { mask, args } if depth > 0 && args.len() == 2 => {
+                let a = self.slot_word_key(&args[0], depth - 1, visited)?;
+                let b = self.slot_word_key(&args[1], depth - 1, visited)?;
+                Some(SlotWordKey::Lanes(*mask, vec![a, b]))
+            }
+            Source::LanePhi { block, args } if depth > 0 => {
+                self.block[*block]?;
+                if !visited.insert(src as *const Source) {
+                    return Some(SlotWordKey::BackRef(*block));
+                }
+                let mut any_some = false;
+                let mut keys = Vec::new();
+                for (&q, opt) in self.x.p.blocks[*block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    match opt {
+                        Some(a) => {
+                            let Some(k) = self.slot_word_key(a, depth - 1, visited) else {
+                                visited.remove(&(src as *const Source));
+                                return None;
+                            };
+                            keys.push(Some(k));
+                            any_some = true;
+                        }
+                        None => keys.push(None),
+                    }
+                }
+                visited.remove(&(src as *const Source));
+                any_some.then_some(SlotWordKey::LanePhi(*block, keys))
+            }
+            Source::Phi { block, args } if depth > 0 => {
+                self.block[*block]?;
+                if !visited.insert(src as *const Source) {
+                    return Some(SlotWordKey::BackRef(*block));
+                }
+                let mut keys = Vec::new();
+                for (&q, a) in self.x.p.blocks[*block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    let Some(k) = self.slot_word_key(a, depth - 1, visited) else {
+                        visited.remove(&(src as *const Source));
+                        return None;
+                    };
+                    keys.push(k);
+                }
+                visited.remove(&(src as *const Source));
+                (!keys.is_empty()).then_some(SlotWordKey::Phi(*block, keys))
+            }
+            _ => None,
         }
-        let key = (self.cur, *load, *first);
-        if let Some(&v) = self.strides.get(&key) {
-            return Ok(Some(v));
-        }
+    }
+
+    fn load_clamped_slot_word(&mut self, slot: V) -> V {
         let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
@@ -10060,10 +10248,184 @@ impl<'a> Lower<'a> {
             139,
             &[h, byte, iu, mask, align],
         );
+        #[cfg(test)]
+        {
+            self.slot_word_loads_emitted += 1;
+        }
         let f = self.s.m.extract(c, r, 0);
-        let v = self.as_int(f);
-        self.strides.insert(key, v);
-        Ok(Some(v))
+        self.as_int(f)
+    }
+
+    fn fill_slot_word_phi(
+        &mut self,
+        phi: V,
+        block: usize,
+        args: PendingSlotWordArgsRef<'_>,
+        depth: u32,
+    ) -> Result<(), Why> {
+        let p = self.x.p;
+        let mut incoming = Vec::new();
+        match args {
+            PendingSlotWordArgsRef::Phi(args) => {
+                for (&q, arg) in p.blocks[block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    let tail = self.tail[q].ok_or("a descriptor joined from a later block")?;
+                    let at = self.edges.get(&(q, block)).copied().unwrap_or(tail);
+                    let here = std::mem::replace(&mut self.cur, at);
+                    let res = self.slot_word_inner(arg, depth - 1);
+                    self.cur = here;
+                    let word = res?.ok_or("a composite slot_word without a heap leaf")?;
+                    incoming.push((word, at));
+                }
+            }
+            PendingSlotWordArgsRef::LanePhi(args) => {
+                for (&q, arg) in p.blocks[block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    let tail = self.tail[q].ok_or("a descriptor joined from a later block")?;
+                    let at = self.edges.get(&(q, block)).copied().unwrap_or(tail);
+                    let word = match arg {
+                        Some(arg) => {
+                            let here = std::mem::replace(&mut self.cur, at);
+                            let res = self.slot_word_inner(arg, depth - 1);
+                            self.cur = here;
+                            res?.ok_or("a composite slot_word without a heap leaf")?
+                        }
+                        // `resource::track` emits `None` solely for edges proven
+                        // unreachable (`meet == false`) for every lane reaching
+                        // this access. Matching `lane_heap_index`, supply inert 0
+                        // with no `SLOT_STRIDES` load so dead edges can never
+                        // affect any active lane.
+                        None => self.s.m.i32(0),
+                    };
+                    incoming.push((word, at));
+                }
+            }
+        }
+        self.s.m.set_phi(phi, incoming);
+        Ok(())
+    }
+
+    /// The host's dword for the buffer view `src` names, when every reachable
+    /// branch of `src` picks its descriptor from the view heap (`ResourceHeap`):
+    /// its stride and kind ([`super::shader::SLOT_STRIDES`]), in the current
+    /// block.
+    fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        self.slot_word_inner(src, 8)
+    }
+
+    fn slot_word_inner(&mut self, src: &Source, depth: u32) -> Result<Option<V>, Why> {
+        match src {
+            Source::Loaded { load, first } => {
+                if !self.is_heap_load(*load) {
+                    return Ok(None);
+                }
+                let key = (self.cur, *load, *first);
+                if let Some(&v) = self.strides.get(&key) {
+                    return Ok(Some(v));
+                }
+                let slot = self.heap_index(*load, *first, false)?;
+                let v = self.load_clamped_slot_word(slot);
+                self.strides.insert(key, v);
+                Ok(Some(v))
+            }
+            Source::Lanes { mask, args } | Source::Select { scc: mask, args }
+                if depth > 0 && args.len() == 2 =>
+            {
+                let Some(key) = self.slot_word_key(src, depth, &mut HashSet::new()) else {
+                    return Ok(None);
+                };
+                let cache_key = (self.cur, key);
+                if let Some(&v) = self.composite_strides.get(&cache_key) {
+                    return Ok(Some(v));
+                }
+                let cond = if matches!(src, Source::Lanes { .. }) {
+                    let &m = self
+                        .x
+                        .st
+                        .masks
+                        .get(mask)
+                        .ok_or("a descriptor chosen per lane by an untracked mask")?;
+                    self.boolean(m, self.cur)?
+                } else {
+                    match self.get(*mask)? {
+                        Val::Bit(x) => x,
+                        _ => return Err("SCC without a value"),
+                    }
+                };
+                let (Some(set), Some(clear)) = (
+                    self.slot_word_inner(&args[0], depth - 1)?,
+                    self.slot_word_inner(&args[1], depth - 1)?,
+                ) else {
+                    return Ok(None);
+                };
+                let v = self.s.m.select(self.cur, cond, set, clear);
+                #[cfg(test)]
+                {
+                    self.slot_word_composites_emitted += 1;
+                }
+                self.composite_strides.insert(cache_key, v);
+                Ok(Some(v))
+            }
+            Source::LanePhi { block, args } if depth > 0 => self.slot_word_phi(
+                src,
+                *block,
+                PendingSlotWordArgsRef::LanePhi(args),
+                depth,
+            ),
+            Source::Phi { block, args } if depth > 0 => self.slot_word_phi(
+                src,
+                *block,
+                PendingSlotWordArgsRef::Phi(args),
+                depth,
+            ),
+            _ => Ok(None),
+        }
+    }
+
+    fn slot_word_phi(
+        &mut self,
+        src: &Source,
+        block: usize,
+        args: PendingSlotWordArgsRef<'_>,
+        depth: u32,
+    ) -> Result<Option<V>, Why> {
+        let Some(key) = self.slot_word_key(src, depth, &mut HashSet::new()) else {
+            return Ok(None);
+        };
+        let join = self.block[block].expect("checked by slot_word_key");
+        let cache_key = (join, key);
+        if let Some(&v) = self.composite_strides.get(&cache_key) {
+            return Ok(Some(v));
+        }
+        let phi = self.s.m.phi(join, self.s.t.i32);
+        #[cfg(test)]
+        {
+            self.slot_word_composites_emitted += 1;
+        }
+        self.composite_strides.insert(cache_key, phi);
+        let pending = self.x.p.blocks[block]
+            .preds
+            .iter()
+            .any(|&q| self.block[q].is_some() && self.tail[q].is_none());
+        if pending {
+            let owned = match args {
+                PendingSlotWordArgsRef::Phi(a) => PendingSlotWordArgs::Phi(a.to_vec()),
+                PendingSlotWordArgsRef::LanePhi(a) => PendingSlotWordArgs::LanePhi(a.to_vec()),
+            };
+            self.pending_slot_words.push(PendingSlotWord {
+                phi,
+                block,
+                args: owned,
+                depth,
+            });
+        } else {
+            self.fill_slot_word_phi(phi, block, args, depth)?;
+        }
+        Ok(Some(phi))
     }
 
     /// The bytes by which the raw view of the buffer descriptor `src` begins
@@ -15243,6 +15605,8 @@ impl<'a> Lower<'a> {
                 && self.made_phis.is_empty()
                 && self.data_phis.is_empty()
                 && self.free_phis.is_empty()
+                && self.pending_slot_words.is_empty()
+                && self.pending_descriptor_phis.is_empty()
             {
                 break;
             }
@@ -15313,6 +15677,14 @@ impl<'a> Lower<'a> {
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(m, incoming);
+        }
+        for p_sw in std::mem::take(&mut self.pending_slot_words) {
+            self.fill_slot_word_phi(p_sw.phi, p_sw.block, p_sw.args.as_ref(), p_sw.depth)
+                .map_err(|w| unsupported(p.blocks[p_sw.block].offset, w))?;
+        }
+        for (phi, block, args, sampler, depth) in std::mem::take(&mut self.pending_descriptor_phis) {
+            self.fill_descriptor_phi(phi, block, &args, sampler, depth)
+                .map_err(|w| unsupported(p.blocks[block].offset, w))?;
         }
         // The edges over which a join is read ([`Self::live_edges`]); what the others bring
         // is never read.
