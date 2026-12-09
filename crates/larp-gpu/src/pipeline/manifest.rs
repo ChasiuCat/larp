@@ -400,6 +400,11 @@ struct Parts {
     /// Digest of `larp-shader` translator/data sources, `PIPELINE_SOURCES`,
     /// `Cargo.lock`, the package version, and the `rustc` version.
     sources: [u8; 32],
+    /// The build's configuration (`LARP_BUILD_CONFIG`, from `build.rs`): the
+    /// active features, target and target features, profile, opt-level and a
+    /// digest of the `rustc` flags. The same sources built another way can
+    /// lay pipelines out otherwise.
+    build_config: &'static str,
     /// The translation's settings ([`translation_settings`]); its sources
     /// and the package version are in [`Parts::sources`].
     translation: [u8; 32],
@@ -435,6 +440,7 @@ impl Parts {
         part(VERSION);
         part(&self.dir);
         part(&self.sources);
+        part(self.build_config.as_bytes());
         part(&self.translation);
         part(&[u8::from(self.diagnostics)]);
         part(&[u8::from(self.sites_counted)]);
@@ -465,6 +471,7 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         sources: *source_digest(),
+        build_config: env!("LARP_BUILD_CONFIG"),
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
         sites_counted: larp_shader::emit::sites::counted(),
@@ -643,6 +650,7 @@ mod tests {
         Parts {
             dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
             sources: [1; 32],
+            build_config: "features=;target=x86_64-pc-windows-msvc;profile=release",
             translation: [2; 32],
             diagnostics: false,
             sites_counted: false,
@@ -670,9 +678,10 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 19] = [
+        let flips: [(&str, Flip); 20] = [
             ("dir", |p| p.dir.push(b'2')),
             ("sources", |p| p.sources[31] ^= 1),
+            ("build config", |p| p.build_config = "features=diagnostics;profile=release"),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("diagnostics", |p| p.diagnostics = true),
             ("sites counted", |p| p.sites_counted = true),
@@ -892,6 +901,37 @@ mod tests {
         feed_normalized_lf(&mut h_lf, b"fn f() {\n    let x = 1;\n}\n");
         feed_normalized_lf(&mut h_crlf, b"fn f() {\r\n    let x = 1;\r\n}\r\n");
         assert_eq!(h_lf.finalize().as_bytes(), h_crlf.finalize().as_bytes());
+    }
+
+    #[test]
+    fn build_config_changes_the_identity() {
+        // Same sources, `Cargo.lock` and `rustc`, built another way: no file of
+        // one build is read by the other.
+        let configs = [
+            "features=;target=x86_64-pc-windows-msvc;profile=release;opt-level=3;target-features=;rustflags=0",
+            "features=diagnostics;target=x86_64-pc-windows-msvc;profile=release;opt-level=3;target-features=;rustflags=0",
+            "features=;target=x86_64-unknown-linux-gnu;profile=release;opt-level=3;target-features=;rustflags=0",
+            "features=;target=x86_64-pc-windows-msvc;profile=debug;opt-level=0;target-features=;rustflags=0",
+            "features=;target=x86_64-pc-windows-msvc;profile=release;opt-level=3;target-features=avx2;rustflags=0",
+            "features=;target=x86_64-pc-windows-msvc;profile=release;opt-level=3;target-features=;rustflags=1",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for config in configs {
+            let mut p = parts();
+            p.build_config = config;
+            assert!(seen.insert(p.identity()), "{config} shares an identity");
+        }
+        // This build's own configuration names each input.
+        let own = env!("LARP_BUILD_CONFIG");
+        for key in ["features=", ";target=", ";profile=", ";opt-level=", ";target-features=", ";rustflags="] {
+            assert!(own.contains(key), "`LARP_BUILD_CONFIG` lacks {key}: {own}");
+        }
+        assert!(!own.contains(";target=;"), "`LARP_BUILD_CONFIG` has no target: {own}");
+        assert_eq!(
+            own.contains("diagnostics"),
+            cfg!(feature = "diagnostics"),
+            "`LARP_BUILD_CONFIG` features follow the build's: {own}"
+        );
     }
 
     #[test]
