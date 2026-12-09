@@ -444,58 +444,10 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
     Some(parts.identity())
 }
 
-/// The settings a translation runs with, as the shader cache's identity
-/// takes them in: `build` in `crate::shader_cache` hashes the translator's
-/// sources (`larp_shader::sources`), its own source,
-/// the loop limit (`larp_shader::emit::loop_limit`), the view heap's null
-/// slot (`view_heap_limit`) and the end of the title's slots there
-/// (`view_title_limit`), whether the host runs waves of 32
-/// (`host_uses_wave32`), the host's float lowering mode
-/// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
-/// every switch a translation reads
-/// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
-/// hashes the same settings, by the same accessors, the switches by name
-/// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file are in the executable's hash
-/// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
-/// An input added to `build` is to be added here.
+/// The effective translation settings shared with the shader cache. The
+/// compiled translator and cache code are included in [`Parts::exe`].
 fn translation_settings() -> [u8; 32] {
-    translation_settings_for(larp_shader::emit::host_float_bits())
-}
-
-/// [`translation_settings`], with the host's float bits given so a test can
-/// prove they change the identity.
-fn translation_settings_for(float_bits: u32) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
-    // The view heap's limits follow from the host's regions, known once
-    // they are probed (as the shader cache's identity probes them).
-    crate::descriptor::host::probe_view_limit();
-    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-    hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-    // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
-    // under another mode must not be reused.
-    hash.update(&float_bits.to_le_bytes());
-    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-    hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
-    for name in larp_shader::SWITCHES {
-        hash.update(&(name.len() as u64).to_le_bytes());
-        hash.update(name.as_bytes());
-        match std::env::var_os(name) {
-            Some(value) => {
-                let value = value.as_encoded_bytes();
-                hash.update(&[1]);
-                hash.update(&(value.len() as u64).to_le_bytes());
-                hash.update(value);
-            }
-            None => {
-                hash.update(&[0]);
-            }
-        }
-    }
-    *hash.finalize().as_bytes()
+    crate::shader_cache::settings_digest()
 }
 
 fn exe_hash() -> io::Result<[u8; 32]> {
@@ -587,15 +539,6 @@ mod tests {
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
-    }
-
-    #[test]
-    fn a_host_float_mode_changes_the_translation_identity() {
-        // `shader_cache::build` hashes the same bits; a warm entry made under
-        // one mode must not be reused under another.
-        assert_ne!(translation_settings_for(0), translation_settings_for(1));
-        assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
-        assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
     }
 
     #[test]
