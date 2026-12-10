@@ -134,11 +134,13 @@ pub fn manifest_sources() -> &'static [&'static str] {
         let data = [
             include_str!("emit/by_hash/alike.rs"),
             include_str!("emit/by_hash/batched_lane_reads.rs"),
+            include_str!("emit/by_hash/bounded_scalar_reads.rs"),
             include_str!("emit/by_hash/chosen_samplers.rs"),
             include_str!("emit/by_hash/code.rs"),
             include_str!("emit/by_hash/counted_views.rs"),
             include_str!("emit/by_hash/defrag_scan.rs"),
             include_str!("emit/by_hash/exchanged_adds.rs"),
+            include_str!("emit/by_hash/fog_tile_bounds.rs"),
             include_str!("emit/by_hash/half_wave_lds.rs"),
             include_str!("emit/by_hash/idle_lds_reads.rs"),
             include_str!("emit/by_hash/ordered_views.rs"),
