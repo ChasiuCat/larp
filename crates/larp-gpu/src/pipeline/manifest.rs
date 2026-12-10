@@ -625,25 +625,40 @@ fn feed_normalized_lf(hash: &mut blake3::Hasher, bytes: &[u8]) {
     }
 }
 
+fn source_digest_from(
+    pkg_version: &str,
+    rustc_version: &str,
+    cargo_lock: &[u8],
+    shader_sources: &[&str],
+    pipeline_sources: &[(&str, &str)],
+) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    feed_bytes(&mut hash, b"larp-warm-manifest-sources-v1");
+    feed_bytes(&mut hash, pkg_version.as_bytes());
+    feed_bytes(&mut hash, rustc_version.as_bytes());
+    feed_normalized_lf(&mut hash, cargo_lock);
+    hash.update(&(shader_sources.len() as u64).to_le_bytes());
+    for src in shader_sources {
+        feed_normalized_lf(&mut hash, src.as_bytes());
+    }
+    hash.update(&(pipeline_sources.len() as u64).to_le_bytes());
+    for (path, text) in pipeline_sources {
+        feed_bytes(&mut hash, path.as_bytes());
+        feed_normalized_lf(&mut hash, text.as_bytes());
+    }
+    *hash.finalize().as_bytes()
+}
+
 fn source_digest() -> &'static [u8; 32] {
     static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
     DIGEST.get_or_init(|| {
-        let mut hash = blake3::Hasher::new();
-        feed_bytes(&mut hash, b"larp-warm-manifest-sources-v1");
-        feed_bytes(&mut hash, env!("CARGO_PKG_VERSION").as_bytes());
-        feed_bytes(&mut hash, env!("LARP_RUSTC_VERSION").as_bytes());
-        feed_normalized_lf(&mut hash, include_bytes!("../../../../Cargo.lock"));
-        let shader = larp_shader::manifest_sources();
-        hash.update(&(shader.len() as u64).to_le_bytes());
-        for src in shader {
-            feed_normalized_lf(&mut hash, src.as_bytes());
-        }
-        hash.update(&(PIPELINE_SOURCES.len() as u64).to_le_bytes());
-        for (path, text) in PIPELINE_SOURCES {
-            feed_bytes(&mut hash, path.as_bytes());
-            feed_normalized_lf(&mut hash, text.as_bytes());
-        }
-        *hash.finalize().as_bytes()
+        source_digest_from(
+            env!("CARGO_PKG_VERSION"),
+            env!("LARP_RUSTC_VERSION"),
+            include_bytes!("../../../../Cargo.lock"),
+            larp_shader::manifest_sources(),
+            PIPELINE_SOURCES,
+        )
     })
 }
 
@@ -1135,5 +1150,194 @@ mod tests {
         let ver = env!("LARP_RUSTC_VERSION");
         assert!(!ver.is_empty());
         assert_ne!(ver, "unknown");
+    }
+
+    #[test]
+    fn source_digest_boundary_preserves_unrelated_rebuilds_and_invalidates_included_inputs() {
+        // (a) `source_digest()` hashes the exact live build inputs through `source_digest_from`.
+        let live_digest = source_digest_from(
+            env!("CARGO_PKG_VERSION"),
+            env!("LARP_RUSTC_VERSION"),
+            include_bytes!("../../../../Cargo.lock"),
+            larp_shader::manifest_sources(),
+            PIPELINE_SOURCES,
+        );
+        assert_eq!(live_digest, *source_digest());
+
+        // `PIPELINE_SOURCES` only tracks `larp-gpu` modules, never `larp-hle` or other crates.
+        for &(path, _) in PIPELINE_SOURCES {
+            assert!(!path.contains("larp-hle"), "unexpected non-gpu path: {path}");
+            assert!(!path.starts_with("../"), "unexpected out-of-crate path: {path}");
+            assert!(path.ends_with(".rs"), "expected rust source path: {path}");
+        }
+
+        // (b) An unrelated rebuild (e.g. an HLE/audio/input-only change) leaves all
+        // included digest inputs untouched, keeping `Parts::identity()` and the manifest.
+        let pkg_version = "0.1.0";
+        let rustc_version = "rustc 1.85.0 (000000000 2025-01-01)";
+        let cargo_lock = b"version = 4\n[[package]]\nname = \"larp-gpu\"\n";
+        let shader_sources = ["fn emit_a() {}\n", "fn emit_b() {}\n"];
+        let pipeline_sources = [
+            ("pipeline/host.rs", "fn host() {}\n"),
+            ("pipeline/known.rs", "fn known() {}\n"),
+        ];
+
+        let base_digest = source_digest_from(
+            pkg_version,
+            rustc_version,
+            cargo_lock,
+            &shader_sources,
+            &pipeline_sources,
+        );
+        let mut base = parts();
+        base.sources = base_digest;
+        let bytes = encode(&base.identity(), vec![(name(1), name(2)), (name(3), name(4))]);
+
+        let rebuilt_digest = source_digest_from(
+            pkg_version,
+            rustc_version,
+            cargo_lock,
+            &shader_sources,
+            &pipeline_sources,
+        );
+        assert_eq!(rebuilt_digest, base_digest);
+        let mut rebuilt = base.clone();
+        rebuilt.sources = rebuilt_digest;
+        assert_eq!(rebuilt.identity(), base.identity());
+        let decoded = decode(&bytes, &rebuilt.identity())
+            .expect("unrelated rebuild invalidated the warm manifest");
+        assert_eq!(decoded.get(&name(1)), Some(&name(2)));
+        assert_eq!(decoded.get(&name(3)), Some(&name(4)));
+
+        // (c) Mutating any included input changes both the digest and `Parts::identity()`
+        // and invalidates the encoded warm manifest.
+        let cases: [(&str, [u8; 32]); 10] = [
+            (
+                "pkg_version",
+                source_digest_from(
+                    "0.1.1",
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "rustc_version",
+                source_digest_from(
+                    pkg_version,
+                    "rustc 1.86.0 (111111111 2025-02-01)",
+                    cargo_lock,
+                    &shader_sources,
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "cargo_lock",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    b"version = 4\n[[package]]\nname = \"larp-gpu\"\nversion = \"0.2.0\"\n",
+                    &shader_sources,
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "shader_sources content",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &["fn emit_a() { let _ = 1; }\n", "fn emit_b() {}\n"],
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "shader_sources added",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &["fn emit_a() {}\n", "fn emit_b() {}\n", "fn emit_c() {}\n"],
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "shader_sources removed",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &["fn emit_a() {}\n"],
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "pipeline_sources path",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &[
+                        ("pipeline/host_alt.rs", "fn host() {}\n"),
+                        ("pipeline/known.rs", "fn known() {}\n"),
+                    ],
+                ),
+            ),
+            (
+                "pipeline_sources content",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &[
+                        ("pipeline/host.rs", "fn host() {}\n"),
+                        ("pipeline/known.rs", "fn known() { let _ = 1; }\n"),
+                    ],
+                ),
+            ),
+            (
+                "pipeline_sources added",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &[
+                        ("pipeline/host.rs", "fn host() {}\n"),
+                        ("pipeline/known.rs", "fn known() {}\n"),
+                        ("pipeline/extra.rs", "fn extra() {}\n"),
+                    ],
+                ),
+            ),
+            (
+                "pipeline_sources removed",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &[("pipeline/host.rs", "fn host() {}\n")],
+                ),
+            ),
+        ];
+
+        let mut seen_digests = std::collections::HashSet::from([base_digest]);
+        let mut seen_identities = std::collections::HashSet::from([base.identity()]);
+        for (label, changed_digest) in cases {
+            assert_ne!(changed_digest, base_digest, "{label} did not change source_digest_from");
+            assert!(seen_digests.insert(changed_digest), "{label} collided on source_digest_from");
+            let mut changed = base.clone();
+            changed.sources = changed_digest;
+            let changed_identity = changed.identity();
+            assert_ne!(changed_identity, base.identity(), "{label} did not change identity");
+            assert!(seen_identities.insert(changed_identity), "{label} collided on identity");
+            assert!(
+                decode(&bytes, &changed_identity).is_none(),
+                "{label} failed to invalidate the warm manifest"
+            );
+        }
     }
 }
