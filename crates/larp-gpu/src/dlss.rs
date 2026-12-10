@@ -1434,6 +1434,10 @@ fn perf_quality(ratio: f32) -> i32 {
     }
 }
 
+fn perf_quality_for_sizes(render: [u32; 2], output: [u32; 2]) -> i32 {
+    perf_quality(render[0] as f32 / output[0].max(1) as f32)
+}
+
 /// Makes a feature on `list` for a render size up to `render` and an output
 /// of `output`.
 fn make_feature(
@@ -1453,7 +1457,7 @@ fn make_feature(
         return None;
     }
     let map = Map { params, layout: ngx.layout };
-    let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
+    let quality = perf_quality_for_sizes(render, output);
     let mut flags = 0;
     if ctx.flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
@@ -1827,6 +1831,14 @@ mod tests {
         assert_eq!(super::perf_quality(0.72), 4);
         assert_eq!(super::perf_quality(0.77), 4);
         assert_eq!(super::perf_quality(0.98), 5);
+    }
+
+    #[test]
+    fn ultra_quality_dimensions_use_the_same_value_passed_to_ngx() {
+        // 1968x1104 -> 2560x1440 is the Ultra Quality scale used by the runtime.
+        assert_eq!(super::perf_quality_for_sizes([1968, 1104], [2560, 1440]), 4);
+        assert_eq!(super::perf_quality_for_sizes([1712, 960], [2560, 1440]), 2);
+        assert_eq!(super::perf_quality_for_sizes([2560, 1440], [2560, 1440]), 5);
     }
 
     #[test]
