@@ -1813,7 +1813,7 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
     // Q in a vehicle -> D-pad Left (radio on foot; indicator / vehicle menu at the wheel).
     ("radio_wheel", "Q"),
     ("headlights", "H"),
-    // Added after the profile shipped (see `PRESET_ADDITIONS`): puzzle drag
+    // Added after the profile shipped (see `PRESET_ADDITIONS`): vehicle radio/headlights, puzzle drag
     // on the mouse's side buttons, and classic PC flight keys (pilot seat only).
     ("left_stick_drag", "MOUSE4"),
     ("right_stick_drag", "R, MOUSE5"),
@@ -1836,6 +1836,8 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
 /// the missing keys take the preset's value (filled in at load, so the
 /// Classic PC profile picks up new bindings without turning Custom).
 const PRESET_ADDITIONS: &[&str] = &[
+    "radio_wheel",
+    "headlights",
     "left_stick_drag",
     "right_stick_drag",
     "flight_throttle_up",
@@ -1988,7 +1990,7 @@ fn load_profile(raw_text: &mut String, entries: &mut HashMap<String, String>) ->
     let profile = infer_profile(entries);
     if profile == Profile::Classic {
         if matches_preset(entries, profile) {
-            // Older Classic files may omit the puzzle and flight keys.
+            // Older Classic files may omit vehicle, puzzle and flight keys.
             for &(key, value) in profile.preset() {
                 if PRESET_ADDITIONS.contains(&key) && !has_binding(entries, key) {
                     entries.insert(key.to_owned(), value.to_owned());
@@ -5094,7 +5096,7 @@ mod tests {
     }
 
     #[test]
-    fn a_classic_file_from_before_the_flight_keys_stays_classic_and_takes_them() {
+    fn a_classic_file_from_before_preset_additions_stays_classic_and_takes_them() {
         // The user's file: profile = classic with the layout as it shipped.
         let mut old = preset_entries(Profile::Classic);
         for k in PRESET_ADDITIONS {
@@ -5105,6 +5107,11 @@ mod tests {
         let filled = with_preset_additions(&old, Profile::Classic);
         assert_eq!(filled.get("flight_pitch_down").map(String::as_str), Some("NUM8, I"));
         assert_eq!(filled.get("left_stick_drag").map(String::as_str), Some("MOUSE4"));
+        assert_eq!(filled.get("radio_wheel").map(String::as_str), Some("Q"));
+        assert_eq!(filled.get("headlights").map(String::as_str), Some("H"));
+        let bindings = build_bindings(&filled);
+        assert_eq!(bindings.radio_vks, vec![b'Q']);
+        assert_eq!(bindings.headlights_vks, vec![b'H']);
         // Without the profile line, the old exact layout is Classic PC too.
         old.remove("profile");
         assert_eq!(infer_profile(&old), Profile::Classic);
@@ -5120,8 +5127,10 @@ mod tests {
     }
 
     #[test]
-    fn stock_classic_flight_bindings_upgrade_and_custom_bindings_stay() {
+    fn stock_classic_preset_additions_upgrade_and_custom_bindings_stay() {
         let mut stock = preset_entries(Profile::Classic);
+        stock.remove("radio_wheel");
+        stock.remove("headlights");
         for &(key, value) in PREVIOUS_CLASSIC_FLIGHT {
             stock.insert(key.into(), value.into());
         }
@@ -5135,6 +5144,8 @@ mod tests {
         custom.insert("flight_pitch_up".into(), "T".into());
         assert_eq!(load(&mut custom), Profile::Custom);
         assert_eq!(build_bindings(&custom).flight.pitch_up, vec![b'T']);
+        assert!(!custom.contains_key("radio_wheel"));
+        assert!(!custom.contains_key("headlights"));
 
         let mut compact = stock.clone();
         compact.remove("flight_pitch_up");
@@ -5148,6 +5159,8 @@ mod tests {
         assert_eq!(build_bindings(&older), build_bindings(&preset_entries(Profile::Classic)));
 
         assert_eq!(load(&mut stock), Profile::Classic);
+        assert_eq!(stock.get("radio_wheel").map(String::as_str), Some("Q"));
+        assert_eq!(stock.get("headlights").map(String::as_str), Some("H"));
         assert_eq!(build_bindings(&stock), build_bindings(&preset_entries(Profile::Classic)));
     }
 
