@@ -1829,7 +1829,9 @@ impl Module {
                     {
                         self.read_only_handle(inner)
                     }
-                    _ => true,
+                    // Reject heap handles (`createHandleFromHeap`) and other dynamic
+                    // sources conservatively: a heap SRV can alias a writable UAV.
+                    _ => false,
                 }
             }
             // The binding: (first, last, space, class), class 0 an SRV and 2
@@ -8010,6 +8012,7 @@ mod tests {
             Srv,
             Uav,
             SlotMemory,
+            HeapSrv,
         }
         #[derive(Clone, Copy)]
         enum SideEffect {
@@ -8025,10 +8028,12 @@ mod tests {
             let props_ty = k.m.named_struct("dx.types.ResProps", vec![i32t, i32t]);
             let bind_ty = k.m.named_struct("dx.types.ResBind", vec![i32t; 4]);
             let mk_ty = k.m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+            let heap_ty = k.m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
             let ann_ty = k.m.func_ty(i32t, vec![i32t, i32t, props_ty]);
             let bar_ty = k.m.func_ty(void, vec![i32t, i32t]);
             k.m.ptr(bar_ty);
             let mk = k.m.function("dx.op.createHandleFromBinding", mk_ty, Some(Attr::ReadNone), false);
+            let mk_heap = k.m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
             let ann = k.m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
             let barrier = k.m.function("dx.op.barrier", bar_ty, Some(Attr::NoUnwind), false);
             let arr = k.m.array(4, i32t);
@@ -8048,15 +8053,21 @@ mod tests {
                     let space = k.m.i32(ROOT_CBV_SPACE);
                     k.m.aggregate(bind_ty, &[slot, slot, space, k0])
                 }
-                View::Srv | View::Uav => k.m.aggregate(bind_ty, &[k0, k0, k0, k0]),
+                View::Srv | View::Uav | View::HeapSrv => k.m.aggregate(bind_ty, &[k0, k0, k0, k0]),
             };
             // A raw buffer SRV, or the same as a UAV.
             let kind = k.m.i32(match view {
                 View::Uav => 0x100b,
-                View::Srv | View::SlotMemory => 11,
+                View::Srv | View::SlotMemory | View::HeapSrv => 11,
             });
             let props = k.m.aggregate(props_ty, &[kind, k0]);
-            let h = k.m.call(k.b, mk, vec![k217, bind, k0, no]);
+            let h = match view {
+                View::HeapSrv => {
+                    let k218 = k.m.i32(218);
+                    k.m.call(k.b, mk_heap, vec![k218, k0, no, no])
+                }
+                _ => k.m.call(k.b, mk, vec![k217, bind, k0, no]),
+            };
             let ah = k.m.call(k.b, ann, vec![k216, h, props]);
             let (head, exit) = (k.m.new_block(), k.m.new_block());
             k.m.terminate(k.b, Term::Br(head));
@@ -8098,6 +8109,7 @@ mod tests {
         for (view, side) in [
             (View::Uav, SideEffect::None),
             (View::SlotMemory, SideEffect::None),
+            (View::HeapSrv, SideEffect::None),
             (View::Srv, SideEffect::StoreCall),
             (View::Srv, SideEffect::Barrier),
             (View::Srv, SideEffect::LdsStore),
