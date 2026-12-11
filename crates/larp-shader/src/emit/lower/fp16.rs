@@ -409,10 +409,12 @@ mod tests {
         })
         .expect("lower");
         let mut dxil = l.dxil;
-        if let Ok(mut v) =
-            validator::Validator::load(validator::Validator::default_path().as_deref())
-        {
-            v.validate(&mut dxil).expect("DXIL validation failed");
+        match validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            Ok(mut validator) => validator.validate(&mut dxil).expect("DXIL validation failed"),
+            Err(error) if std::env::var_os("LARP_DXIL").is_some() => {
+                panic!("LARP_DXIL is set but its validator does not load: {error}");
+            }
+            Err(_) => {}
         }
         HostShader {
             stage: HwStage::Cs,
