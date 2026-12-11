@@ -479,6 +479,8 @@ struct Parts {
     mesh_shaders: bool,
     depth_bounds: bool,
     is_amd: bool,
+    /// A device known to lack native 16-bit ops refuses replacements that use them.
+    native_16bit_ops: Option<bool>,
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, as many of them as were
     /// placed, or unordered.
@@ -511,6 +513,11 @@ impl Parts {
         part(&[u8::from(self.mesh_shaders)]);
         part(&[u8::from(self.depth_bounds)]);
         part(&[u8::from(self.is_amd)]);
+        part(&[match self.native_16bit_ops {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        }]);
         part(&self.samplers);
         for module in &self.modules {
             part(module);
@@ -540,6 +547,7 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
         mesh_shaders: host.is_some_and(|h| h.mesh_shaders()),
         depth_bounds: host.is_some_and(|h| h.depth_bounds()),
         is_amd: host.is_some_and(|h| h.is_amd()),
+        native_16bit_ops: crate::host::native_16bit_ops(),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
@@ -746,6 +754,7 @@ mod tests {
             mesh_shaders: false,
             depth_bounds: false,
             is_amd: false,
+            native_16bit_ops: None,
             samplers: b"title places".to_vec(),
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
@@ -792,7 +801,7 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 20] = [
+        let flips: [(&str, Flip); 22] = [
             ("dir", |p| p.dir.push(b'2')),
             ("sources", |p| p.sources[31] ^= 1),
             ("build config", |p| p.build_config = "features=diagnostics;profile=release"),
@@ -806,6 +815,8 @@ mod tests {
             ("mesh shaders", |p| p.mesh_shaders = true),
             ("depth bounds", |p| p.depth_bounds = true),
             ("is amd", |p| p.is_amd = true),
+            ("native 16-bit supported", |p| p.native_16bit_ops = Some(true)),
+            ("native 16-bit unsupported", |p| p.native_16bit_ops = Some(false)),
             // The static samplers' places: part of the list, or no order kept.
             ("samplers in part", |p| {
                 p.samplers.extend(25u32.to_le_bytes())
