@@ -702,17 +702,19 @@ fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
 fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
-        // The shared typed translation digest already owns these switches.
-        && !larp_shader::SWITCHES.contains(&key.as_str())
         && !RUNTIME_ONLY.contains(&key.as_str())
         && !PLACES.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
-/// Those of `vars` that [`affects_blobs`], sorted by name and value.
+/// Blob-affecting variables outside the shared translation digest, sorted
+/// by name and value. The translation digest already owns the shader switches.
 fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut env: Vec<_> = vars
-        .filter(|(key, _)| affects_blobs(key))
+        .filter(|(key, _)| {
+            affects_blobs(key)
+                && !larp_shader::SWITCHES.iter().any(|&name| key.eq_ignore_ascii_case(name))
+        })
         .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
         .collect();
     env.sort();
