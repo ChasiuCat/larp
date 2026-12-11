@@ -127,6 +127,10 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Whether the adapter reports a Unified Memory Architecture (APU/iGPU).
+    uma: bool,
+    /// Whether the UMA adapter supports cache-coherent CPU/GPU access.
+    cache_coherent_uma: bool,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -3027,6 +3031,12 @@ fn tiers_are_written_as_their_version() {
     assert_eq!(tier_text(0), "0.0");
 }
 
+/// Whether a host device has already been created and reports UMA (never
+/// initializes D3D12 prematurely).
+pub(crate) fn is_uma_if_ready() -> bool {
+    HOST.get().and_then(Option::as_ref).is_some_and(Host::is_uma)
+}
+
 /// Native driver blob compatibility for the adapter selected by D3D12.
 pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
     // SAFETY: the live adapter fills a descriptor with value fields.
@@ -3233,6 +3243,8 @@ fn create() -> windows::core::Result<Host> {
         }
         tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
         let native = !on_wine();
+        // Under Wine, vkd3d-proton's dxil-spirv reads the translated code: one return block.
+        larp_shader::emit::set_single_return(!native);
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
@@ -3307,6 +3319,57 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
+        let (uma, cache_coherent_uma, uma_source) = {
+            let mut arch1 = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+            let (mut is_uma, coherent, mut source) = if device
+                .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut arch1).cast(), size_of_val(&arch1) as u32)
+                .is_ok()
+            {
+                (arch1.UMA.as_bool(), arch1.CacheCoherentUMA.as_bool(), "d3d12-arch1")
+            } else {
+                let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+                if device
+                    .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, (&raw mut arch).cast(), size_of_val(&arch) as u32)
+                    .is_ok()
+                {
+                    (arch.UMA.as_bool(), arch.CacheCoherentUMA.as_bool(), "d3d12-arch")
+                } else {
+                    (false, false, "unknown")
+                }
+            };
+            match std::env::var("LARP_UMA").ok().as_deref().map(str::trim) {
+                Some("1" | "on" | "true") => {
+                    is_uma = true;
+                    source = "env";
+                }
+                Some("0" | "off" | "false") => {
+                    is_uma = false;
+                    source = "env";
+                }
+                _ if !is_uma && !native => {
+                    // vkd3d-proton exposes AMD/Intel APUs as discrete-like VRAM carveout + GTT;
+                    // identify integrated APUs via DXGI adapter memory sizes.
+                    if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
+                        let vram = desc.DedicatedVideoMemory as u64;
+                        let shared = desc.SharedSystemMemory as u64;
+                        if matches!(desc.VendorId, 0x1002 | 0x8086)
+                            && vram <= (4u64 << 30)
+                            && shared >= (4u64 << 30)
+                            && shared >= vram.saturating_mul(2)
+                        {
+                            is_uma = true;
+                            source = "wine-dxgi-apu";
+                        }
+                    }
+                }
+                _ => {}
+            }
+            (is_uma, coherent, source)
+        };
+        // Said under Wine only: the native log stays as it was.
+        if !native {
+            tracing::info!(uma, cache_coherent_uma, source = uma_source, "host device: memory architecture");
+        }
         say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
@@ -3333,6 +3396,8 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
+            uma,
+            cache_coherent_uma,
         })
     }
 }
@@ -14720,7 +14785,7 @@ unsafe extern "system" {
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
+pub fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -14949,10 +15014,33 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+/// The swap chain's back buffers: Streamline's count when it owns the swap
+/// chain (`crate::slfg::buffers`); else `LARP_SWAP_BUFFERS` (`2..=4`) when
+/// set; else `3` on Wine UMA hosts when frame generation is active or asked
+/// (avoiding backbuffer acquisition stalls); else [`BUFFERS`].
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        return crate::slfg::buffers();
+    }
+    static ASKED: OnceLock<Option<u32>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_SWAP_BUFFERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|n| n.clamp(2, 4))
+    });
+    if let Some(n) = asked {
+        return n;
+    }
+    if on_wine()
+        && is_uma_if_ready()
+        && (crate::dlssfg::generated_each() > 0
+            || std::env::var("LARP_FRAME_GENERATION").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "off"))
+    {
+        3
+    } else {
+        BUFFERS
+    }
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -18275,6 +18363,17 @@ impl Host {
                 let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
                 amd_adapter(d.VendorId, &String::from_utf16_lossy(&d.Description[..end]))
             })
+    }
+
+    /// Whether the host device reports a Unified Memory Architecture (APU / integrated GPU).
+    pub(crate) fn is_uma(&self) -> bool {
+        self.uma
+    }
+
+    /// Whether the host UMA device supports cache-coherent CPU/GPU access.
+    #[allow(dead_code)]
+    pub(crate) fn is_cache_coherent_uma(&self) -> bool {
+        self.cache_coherent_uma
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
