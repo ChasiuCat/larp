@@ -11,8 +11,9 @@ use super::{Encoding, Instruction};
 pub enum Operand {
     /// Scalar registers by operand code: 0-105 `s0`-`s105`, 106/107
     /// `vcc_lo`/`vcc_hi`, 108-123 `ttmp0`-`ttmp15`, 124 `m0`, 125 `null`,
-    /// 126/127 `exec_lo`/`exec_hi`. The decoder gives no code above 127; the
-    /// IR names scalars parked in VGPR lanes by the codes from 128 up
+    /// 126/127 `exec_lo`/`exec_hi`. The decoder gives a code above 127 only
+    /// from an 8-bit VALU scalar destination, where it names no register;
+    /// the IR names scalars parked in VGPR lanes by the codes from 128 up
     /// (`crate::ir::PARKED`).
     Scalar {
         code: u8,
@@ -589,7 +590,9 @@ impl Instruction {
                     }
                 }
                 let vdst = w0 & 0xFF;
-                v.dst = Some(if compare {
+                v.dst = Some(if name.starts_with("v_cmpx") {
+                    scalar(EXEC, lanes)
+                } else if compare {
                     scalar(vdst as u8, lanes)
                 } else {
                     valu_dst(name, vdst, dst_n)

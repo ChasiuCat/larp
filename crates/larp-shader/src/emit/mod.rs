@@ -123,11 +123,11 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_float_bits, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -170,8 +170,18 @@ pub fn loop_limit() -> u32 {
 pub fn loop_report() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("LARP_LOOP_REPORT").is_some_and(|v| v != "0")
+        cfg!(feature = "diagnostics") && loop_report_enabled(std::env::var_os("LARP_LOOP_REPORT").as_deref())
     })
+}
+
+/// Whether `LARP_LOOP_REPORT`'s value `value` enables the report: any set
+/// value other than `0` (the documented literal) once its surrounding
+/// whitespace is gone -- which cmd keeps, so `set LARP_LOOP_REPORT=0 && ...`
+/// stores `"0 "` and must still disable. A value that is not text is not
+/// the literal `0` either, so it enables, as any other set value does;
+/// unset does not.
+fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v.to_str().is_none_or(|s| s.trim() != "0"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -283,8 +293,10 @@ pub struct HostShader {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// The table entries (root parameter, entry) whose dword the program
     /// takes as a view's heap slot alone: it reads the view's descriptor as
-    /// numbers (its size), or reads or writes the view through a handle that
-    /// is no raw shader view's. With
+    /// numbers (its size), reads or writes the view through a handle that
+    /// is no raw shader view's, or (for the programs
+    /// `by_hash::BOUNDED_SCALAR_READS` names) needs its bounds for a scalar
+    /// buffer read at an offset the code computes. With
     /// [`EVERY_ENTRY`] for the entry: any entry of the table (it reaches
     /// the table for such a use at a place its code does not fix). At
     /// every other entry the host may name a buffer view's bytes where they
@@ -1223,4 +1235,47 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::loop_report_enabled;
+    use std::ffi::OsStr;
+
+    fn enabled(value: &str) -> bool {
+        loop_report_enabled(Some(OsStr::new(value)))
+    }
+
+    #[test]
+    fn loop_report_is_disabled_only_by_trimmed_zero() {
+        // Unset, and the literal `0` -- with the trailing space cmd keeps
+        // (`set LARP_LOOP_REPORT=0 && ...` stores `"0 "`) gone -- disable.
+        assert!(!loop_report_enabled(None), "unset");
+        for value in ["0", "0 ", " 0", " 0\r"] {
+            assert!(!enabled(value), "{value:?} should disable the loop report");
+        }
+        // Any other set value enables it, as documented -- the literal `0`
+        // is the only off word here, so even `off` and the empty value do.
+        for value in ["1", "", "00", "0 0", "off"] {
+            assert!(enabled(value), "{value:?} should enable the loop report");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loop_report_is_enabled_by_a_value_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        // Not the literal `0`, so it enables, as any other set value does.
+        assert!(loop_report_enabled(Some(OsStr::from_bytes(b"0\xFF"))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn loop_report_is_enabled_by_a_value_that_is_not_utf16_text() {
+        use std::os::windows::ffi::OsStringExt;
+        // `0` with a lone surrogate in it: not the literal `0`, so it
+        // enables, as any other set value does.
+        let value = std::ffi::OsString::from_wide(&[0x30, 0xD800]);
+        assert!(loop_report_enabled(Some(&value)));
+    }
 }
