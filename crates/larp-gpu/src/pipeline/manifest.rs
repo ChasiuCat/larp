@@ -48,10 +48,13 @@ const IDENTITY: usize = 32;
 const SCOPE: usize = 16;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 16 + SCOPE + 16;
+/// [`load`]'s word for a manifest of another identity.
+const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+/// runtime knobs, logging, stall and crash diagnostics, and this switch
+/// itself.
+const RUNTIME_ONLY: [&str; 26] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -67,9 +70,55 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    "LARP_STALL_S",
+    "LARP_STACKS",
+    "LARP_STACKS_AT_KILL",
+    "LARP_TITLE_WATCHDOG",
+    // The CPU convolution reverb's bypass (`larp_hle` `dsp`) and the title's
+    // recording-thread count (`apps/larp` `subrender`): neither reaches a
+    // pipeline's description, so live A/B of either keeps the manifest.
+    "LARP_DSP_REVERB",
+    "LARP_SUBRENDER_WORKERS",
+    // The input mapping and button prompts, and the mouse and driving knobs
+    // with them: the play launchers set different values of the first four
+    // (mnk/pad, keys/xbox/playstation) and of the last two between them, and
+    // all of them are read in `larp_hle`'s input module (`gameinput`) or in
+    // the host's window - none reaches a pipeline's description or a
+    // translation's settings. Leaving them in the identity threw the warm
+    // manifest away every time a run switched between launchers (say
+    // keyboard/mouse to a pad), and the whole description of the drawn
+    // pipelines was then made again: a minute or more of worker time, on
+    // every change of controller.
+    "LARP_CONTROLS",
+    "LARP_PROMPTS",
+    "LARP_MOUSE_CAMERA",
+    "LARP_KEYBOARD_DRIVING",
+    "LARP_VEHICLE_AUTO_CENTER",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+/// Nor do these folders and files, which say where larp keeps or finds
+/// things outside the title's pipelines: its data, the blobs' folder (which
+/// is in the identity as the folder itself), captures, the input script,
+/// controls, and the upscaler, frame generation and pad libraries. Moving
+/// one, or only quoting it differently, changed the hash and kept no
+/// manifest before (the paths themselves are still read by their own code,
+/// with its own rules). Not
+/// `LARP_SHADER_REPLACE`, whose replacements a description is made from, nor
+/// `LARP_GAME_DIR`, the title itself.
+const PLACES: [&str; 11] = [
+    "LARP_DATA_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_CAPTURE",
+    "LARP_INPUT_SCRIPT",
+    "LARP_CONTROLS_INI",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_DITTOSR_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_SDL_PATH",
+    "LARP_MFG_UNLOCKER_DLL",
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,7 +218,7 @@ pub(crate) fn load() {
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+            None => (Entries::new(), STALE),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
         Err(e) => {
@@ -185,6 +234,14 @@ pub(crate) fn load() {
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
         tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
+    } else if found == STALE {
+        // Every pipeline is then described again (a minute or more): say
+        // so where a release build's log shows it.
+        tracing::info!(
+            ?mode,
+            ms,
+            "pipeline warm manifest: made under another build, driver or another setting a pipeline depends on; not used, written anew"
+        );
     } else {
         tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
@@ -405,6 +462,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/blobs.rs", include_str!("blobs.rs")),
     ("pipeline/created.rs", include_str!("created.rs")),
     ("pipeline/host.rs", include_str!("host.rs")),
+    ("pipeline/known.rs", include_str!("known.rs")),
     ("pipeline/make.rs", include_str!("make.rs")),
     ("pipeline/manifest.rs", include_str!("manifest.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
@@ -448,9 +506,12 @@ struct Parts {
     mesh_shaders: bool,
     depth_bounds: bool,
     is_amd: bool,
+    /// A device known to lack native 16-bit ops refuses replacements that use them.
+    native_16bit_ops: Option<bool>,
     /// What the static samplers' places in a name are this run
-    /// (`super::samplers::identity`): the list's, none, or this run's own.
-    samplers: &'static [u8],
+    /// (`super::samplers::identity`): the list's, as many of them as were
+    /// placed, or unordered.
+    samplers: Vec<u8>,
     /// The loaded D3D12 runtime's modules: path, size and time.
     modules: [Vec<u8>; 2],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
@@ -479,7 +540,12 @@ impl Parts {
         part(&[u8::from(self.mesh_shaders)]);
         part(&[u8::from(self.depth_bounds)]);
         part(&[u8::from(self.is_amd)]);
-        part(self.samplers);
+        part(&[match self.native_16bit_ops {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        }]);
+        part(&self.samplers);
         for module in &self.modules {
             part(module);
         }
@@ -508,6 +574,7 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
         mesh_shaders: host.is_some_and(|h| h.mesh_shaders()),
         depth_bounds: host.is_some_and(|h| h.depth_bounds()),
         is_amd: host.is_some_and(|h| h.is_amd()),
+        native_16bit_ops: crate::host::native_16bit_ops(),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
@@ -638,30 +705,45 @@ fn entry_scope_parts<'a>(
     scope
 }
 
+fn source_digest_from(
+    pkg_version: &str,
+    rustc_version: &str,
+    cargo_lock: &[u8],
+    shader_sources: &[&str],
+    pipeline_sources: &[(&str, &str)],
+) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    feed_bytes(&mut hash, b"larp-warm-manifest-core-sources-v2");
+    feed_bytes(&mut hash, pkg_version.as_bytes());
+    feed_bytes(&mut hash, rustc_version.as_bytes());
+    feed_normalized_lf(&mut hash, cargo_lock);
+    hash.update(&(shader_sources.len() as u64).to_le_bytes());
+    for src in shader_sources {
+        feed_normalized_lf(&mut hash, src.as_bytes());
+    }
+    hash.update(&(pipeline_sources.len() as u64).to_le_bytes());
+    for (path, text) in pipeline_sources {
+        feed_bytes(&mut hash, path.as_bytes());
+        feed_normalized_lf(&mut hash, text.as_bytes());
+    }
+    *hash.finalize().as_bytes()
+}
+
 fn source_digest() -> &'static [u8; 32] {
     static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
     DIGEST.get_or_init(|| {
-        let mut hash = blake3::Hasher::new();
-        feed_bytes(&mut hash, b"larp-warm-manifest-core-sources-v2");
-        feed_bytes(&mut hash, env!("CARGO_PKG_VERSION").as_bytes());
-        feed_bytes(&mut hash, env!("LARP_RUSTC_VERSION").as_bytes());
-        feed_normalized_lf(&mut hash, include_bytes!("../../../../Cargo.lock"));
-        let shader = larp_shader::sources();
-        hash.update(&(shader.len() as u64).to_le_bytes());
-        for src in shader {
-            feed_normalized_lf(&mut hash, src.as_bytes());
-        }
-        hash.update(&(PIPELINE_SOURCES.len() as u64).to_le_bytes());
-        for (path, text) in PIPELINE_SOURCES {
-            feed_bytes(&mut hash, path.as_bytes());
-            feed_normalized_lf(&mut hash, text.as_bytes());
-        }
-        *hash.finalize().as_bytes()
+        source_digest_from(
+            env!("CARGO_PKG_VERSION"),
+            env!("LARP_RUSTC_VERSION"),
+            include_bytes!("../../../../Cargo.lock"),
+            larp_shader::sources(),
+            PIPELINE_SOURCES,
+        )
     })
 }
 
-/// The loaded module `name`: its path, size and modification time, or that
-/// it is not loaded.
+/// The loaded module `name`: its path and the bytes of its file, or that it
+/// is not loaded.
 fn module(name: &str) -> Vec<u8> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -685,15 +767,26 @@ fn module(name: &str) -> Vec<u8> {
     let path = PathBuf::from(OsString::from_wide(path));
     out.extend_from_slice(b": ");
     out.extend_from_slice(path.as_os_str().as_encoded_bytes());
-    match std::fs::metadata(&path) {
-        Ok(meta) => {
-            out.extend_from_slice(&meta.len().to_le_bytes());
-            let time = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-            out.extend_from_slice(&time.map_or(0, |t| t.as_nanos()).to_le_bytes());
+    match module_bytes(&path) {
+        Ok(identity) => {
+            out.push(1);
+            out.extend_from_slice(&identity);
         }
-        Err(e) => out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes()),
+        Err(e) => {
+            out.push(0);
+            out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes());
+        }
     }
     out
+}
+
+/// The bytes of the file at `path`, hashed: a replaced module changes this
+/// even when its size and modification time are put back.
+fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(&mut file)?;
+    Ok(*hash.finalize().as_bytes())
 }
 
 /// Whether the variable `key` may change what a pipeline is described as.
@@ -701,6 +794,7 @@ fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
+        && !PLACES.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
@@ -732,7 +826,8 @@ mod tests {
             mesh_shaders: false,
             depth_bounds: false,
             is_amd: false,
-            samplers: b"title places",
+            native_16bit_ops: None,
+            samplers: b"title places".to_vec(),
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
@@ -748,9 +843,37 @@ mod tests {
     }
 
     #[test]
+    fn a_module_is_identified_by_its_bytes() {
+        // A replaced module with the same size and time must change this.
+        let dir = std::env::temp_dir().join(format!("larp-module-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("module.dll");
+        std::fs::write(&path, b"abcd").unwrap();
+        let first = module_bytes(&path).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        std::fs::write(&path, b"abce").unwrap();
+        // The point of the test: the bytes change, the size and the time do
+        // not, so the old path/size/mtime identity would not see it.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        let second = module_bytes(&path).unwrap();
+        assert_ne!(first, second);
+        std::fs::write(&path, b"abcd").unwrap();
+        assert_eq!(first, module_bytes(&path).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 20] = [
+        let flips: [(&str, Flip); 22] = [
             ("dir", |p| p.dir.push(b'2')),
             ("sources", |p| p.sources[31] ^= 1),
             ("build config", |p| p.build_config = "features=diagnostics;profile=release"),
@@ -764,9 +887,13 @@ mod tests {
             ("mesh shaders", |p| p.mesh_shaders = true),
             ("depth bounds", |p| p.depth_bounds = true),
             ("is amd", |p| p.is_amd = true),
-            // The static samplers' places: a refused list, or no order kept.
-            ("samplers refused", |p| p.samplers = b"this run's places"),
-            ("samplers unordered", |p| p.samplers = b"unordered"),
+            ("native 16-bit supported", |p| p.native_16bit_ops = Some(true)),
+            ("native 16-bit unsupported", |p| p.native_16bit_ops = Some(false)),
+            // The static samplers' places: part of the list, or no order kept.
+            ("samplers in part", |p| {
+                p.samplers.extend(25u32.to_le_bytes())
+            }),
+            ("samplers unordered", |p| p.samplers = b"unordered".to_vec()),
             ("d3d12", |p| p.modules[0].push(b'!')),
             ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
             ("env value", |p| p.env[0].1 = b"2".to_vec()),
@@ -790,7 +917,8 @@ mod tests {
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
-            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX",
+            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_DSP_REVERB",
+            "LARP_SUBRENDER_WORKERS", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
@@ -799,16 +927,79 @@ mod tests {
     }
 
     #[test]
-    fn changing_tracy_settings_reuses_the_warm_manifest() {
+    fn changing_runtime_knobs_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10")] {
+        for (key, value) in [
+            ("LARP_TRACY_FINE", "1"),
+            ("LARP_TRACY_WAIT", "10"),
+            ("LARP_DSP_REVERB", "0"),
+            ("LARP_SUBRENDER_WORKERS", "6"),
+        ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
         }
+    }
+
+    /// The launchers' input mapping and button prompts (and the mouse and
+    /// driving knobs they also set) are read only by `larp_hle`'s input
+    /// module and the host's window, so switching launcher - keyboard/mouse
+    /// to a pad, keys to xbox prompts - keeps the warm manifest, where it
+    /// used to throw it away and describe every drawn pipeline again.
+    #[test]
+    fn input_mapping_and_prompts_keep_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
+        for (key, value) in [
+            ("LARP_CONTROLS", "mnk"),
+            ("LARP_CONTROLS", "pad"),
+            ("LARP_PROMPTS", "keys"),
+            ("LARP_PROMPTS", "xbox"),
+            ("LARP_PROMPTS", "playstation"),
+            ("LARP_MOUSE_CAMERA", "direct"),
+            ("LARP_KEYBOARD_DRIVING", "1"),
+            ("LARP_VEHICLE_AUTO_CENTER", "0"),
+        ] {
+            let mut recording = base.clone();
+            recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            let entries = decode(&bytes, &recording.identity())
+                .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        }
+        // A description input still changes the identity.
+        let mut changed = base.clone();
+        changed.env.extend(blob_env(
+            [("LARP_SHADER_REPLACE", "1")].into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        ));
+        assert!(decode(&bytes, &changed.identity()).is_none());
+    }
+
+    /// The stall, stack-dump and watchdog switches only change what a run
+    /// reports or whether the title's watchdog may end it, so turning one on
+    /// for a diagnostic run keeps the normal run's manifest, and the other
+    /// way round. A description input still changes the identity.
+    #[test]
+    fn diagnostic_switches_keep_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for (key, value) in [
+            ("LARP_STALL_S", "20"),
+            ("LARP_STALL_S", "0"),
+            ("LARP_STACKS", "10,60"),
+            ("LARP_STACKS_AT_KILL", "1"),
+            ("LARP_TITLE_WATCHDOG", "0"),
+        ] {
+            assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+        }
+        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a
@@ -824,6 +1015,37 @@ mod tests {
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
+        for place in PLACES {
+            assert!(!affects_blobs(OsStr::new(place)), "{place}");
+        }
+        // Whole names only: a longer name that starts with one still counts.
+        assert!(affects_blobs(OsStr::new("LARP_INPUT_SCRIPT_2")));
+        assert!(affects_blobs(OsStr::new("LARP_CAPTURE_WORLD")));
+    }
+
+    /// A run with its data, captures and input script somewhere else (as a
+    /// test harness or a second install does) keeps the manifest.
+    #[test]
+    fn moving_larps_own_folders_reuses_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
+        let mut moved = base.clone();
+        moved.env.extend(blob_env(
+            [
+                ("LARP_DATA_DIR", "D:\\runs\\a\\data"),
+                ("LARP_CAPTURE", "\"D:\\runs\\a\\cap\""),
+                ("LARP_INPUT_SCRIPT", "0:A;3:A"),
+                ("LARP_DLSS_PATH", "D:\\dlss"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        ));
+        let entries = decode(&bytes, &moved.identity()).expect("a folder invalidated the manifest");
+        assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        // A shader replacement folder still does.
+        let mut replaced = base.clone();
+        replaced.env.extend(blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from("D:\\r"))].into_iter()));
+        assert!(decode(&bytes, &replaced.identity()).is_none());
     }
 
     fn name(n: u8) -> [u8; 16] {
@@ -1058,5 +1280,197 @@ mod tests {
         let ver = env!("LARP_RUSTC_VERSION");
         assert!(!ver.is_empty());
         assert_ne!(ver, "unknown");
+    }
+
+    #[test]
+    fn source_digest_boundary_preserves_unrelated_rebuilds_and_invalidates_included_inputs() {
+        // (a) `source_digest()` hashes the exact live build inputs through `source_digest_from`.
+        let live_digest = source_digest_from(
+            env!("CARGO_PKG_VERSION"),
+            env!("LARP_RUSTC_VERSION"),
+            include_bytes!("../../../../Cargo.lock"),
+            larp_shader::sources(),
+            PIPELINE_SOURCES,
+        );
+        assert_eq!(live_digest, *source_digest());
+
+        // `PIPELINE_SOURCES` only tracks `larp-gpu` modules, never `larp-hle` or other crates.
+        for &(path, _) in PIPELINE_SOURCES {
+            assert!(!path.contains("larp-hle"), "unexpected non-gpu path: {path}");
+            assert!(!path.starts_with("../"), "unexpected out-of-crate path: {path}");
+            assert!(path.ends_with(".rs"), "expected rust source path: {path}");
+        }
+
+        // (b) An unrelated rebuild (e.g. an HLE/audio/input-only change) leaves all
+        // included digest inputs untouched, keeping `Parts::identity()` and the manifest.
+        let pkg_version = "0.1.0";
+        let rustc_version = "rustc 1.85.0 (000000000 2025-01-01)";
+        let cargo_lock = b"version = 4\n[[package]]\nname = \"larp-gpu\"\n";
+        let shader_sources = ["fn emit_a() {}\n", "fn emit_b() {}\n"];
+        let pipeline_sources = [
+            ("pipeline/host.rs", "fn host() {}\n"),
+            ("pipeline/known.rs", "fn known() {}\n"),
+        ];
+
+        let base_digest = source_digest_from(
+            pkg_version,
+            rustc_version,
+            cargo_lock,
+            &shader_sources,
+            &pipeline_sources,
+        );
+        let mut base = parts();
+        base.sources = base_digest;
+        let bytes = encode(
+            &base.identity(),
+            vec![(name(1), [4u8; SCOPE], name(2)), (name(3), [4u8; SCOPE], name(4))],
+        );
+
+        let rebuilt_digest = source_digest_from(
+            pkg_version,
+            rustc_version,
+            cargo_lock,
+            &shader_sources,
+            &pipeline_sources,
+        );
+        assert_eq!(rebuilt_digest, base_digest);
+        let mut rebuilt = base.clone();
+        rebuilt.sources = rebuilt_digest;
+        assert_eq!(rebuilt.identity(), base.identity());
+        let decoded = decode(&bytes, &rebuilt.identity())
+            .expect("unrelated rebuild invalidated the warm manifest");
+        assert_eq!(decoded.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        assert_eq!(decoded.get(&name(3)), Some(&([4u8; SCOPE], name(4))));
+
+        // (c) Mutating any included input changes both the digest and `Parts::identity()`
+        // and invalidates the encoded warm manifest.
+        let cases: [(&str, [u8; 32]); 10] = [
+            (
+                "pkg_version",
+                source_digest_from(
+                    "0.1.1",
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "rustc_version",
+                source_digest_from(
+                    pkg_version,
+                    "rustc 1.86.0 (111111111 2025-02-01)",
+                    cargo_lock,
+                    &shader_sources,
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "cargo_lock",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    b"version = 4\n[[package]]\nname = \"larp-gpu\"\nversion = \"0.2.0\"\n",
+                    &shader_sources,
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "shader_sources content",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &["fn emit_a() { let _ = 1; }\n", "fn emit_b() {}\n"],
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "shader_sources added",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &["fn emit_a() {}\n", "fn emit_b() {}\n", "fn emit_c() {}\n"],
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "shader_sources removed",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &["fn emit_a() {}\n"],
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "pipeline_sources path",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &[
+                        ("pipeline/host_alt.rs", "fn host() {}\n"),
+                        ("pipeline/known.rs", "fn known() {}\n"),
+                    ],
+                ),
+            ),
+            (
+                "pipeline_sources content",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &[
+                        ("pipeline/host.rs", "fn host() {}\n"),
+                        ("pipeline/known.rs", "fn known() { let _ = 1; }\n"),
+                    ],
+                ),
+            ),
+            (
+                "pipeline_sources added",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &[
+                        ("pipeline/host.rs", "fn host() {}\n"),
+                        ("pipeline/known.rs", "fn known() {}\n"),
+                        ("pipeline/extra.rs", "fn extra() {}\n"),
+                    ],
+                ),
+            ),
+            (
+                "pipeline_sources removed",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &[("pipeline/host.rs", "fn host() {}\n")],
+                ),
+            ),
+        ];
+
+        let mut seen_digests = std::collections::HashSet::from([base_digest]);
+        let mut seen_identities = std::collections::HashSet::from([base.identity()]);
+        for (label, changed_digest) in cases {
+            assert_ne!(changed_digest, base_digest, "{label} did not change source_digest_from");
+            assert!(seen_digests.insert(changed_digest), "{label} collided on source_digest_from");
+            let mut changed = base.clone();
+            changed.sources = changed_digest;
+            let changed_identity = changed.identity();
+            assert_ne!(changed_identity, base.identity(), "{label} did not change identity");
+            assert!(seen_identities.insert(changed_identity), "{label} collided on identity");
+            assert!(
+                decode(&bytes, &changed_identity).is_none(),
+                "{label} failed to invalidate the warm manifest"
+            );
+        }
     }
 }
