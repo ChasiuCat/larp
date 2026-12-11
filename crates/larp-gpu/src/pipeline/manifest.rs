@@ -1,27 +1,29 @@
-//! The warm manifest: for each title pipeline made in an earlier run of the
-//! same build, the name of its blob on disk (`super::blobs::name`), so that a
-//! start after the first passes over a pipeline made only for its blob
-//! (`super::make`, `Pending::make`) without translating its shaders or
-//! describing its host pipeline (`HostPipeline::new`) to learn that name.
+//! The warm manifest: for each title pipeline made in an earlier run of a
+//! compatible core build, the per-pipeline scope hash and the name of its blob
+//! on disk (`super::blobs::name`), so that a start after the first passes over
+//! a pipeline made only for its blob (`super::make`, `Pending::make`) without
+//! translating its shaders or describing its host pipeline (`HostPipeline::new`)
+//! to learn that name.
 //!
-//! A blob's name is a hash of the host description, which follows from the
-//! title pipeline's key only for one build of everything between them: the
-//! executable (translator, root signatures, the host's description of the
-//! state), the translation's settings ([`translation_settings`]), the
-//! shader replacements, the driver, the static samplers' places
-//! (`super::samplers`), the host's D3D12 runtime and the environment's
-//! switches. The file holds a hash of all of them ([`Parts`]); a file of
-//! another identity is not read, and the next save writes it anew. A name
-//! with this run's own sampler places is never kept ([`note`]). A pipeline
-//! passed over by the manifest still has its blob checked on disk
-//! (`super::blobs::on_disk`), so a missing or deleted blob is made as before.
+//! A blob's name is a hash of the host description. Its header ([`Parts`])
+//! tracks global core inputs (`larp_shader::sources()`, [`PIPELINE_SOURCES`],
+//! `Cargo.lock`, the package and `rustc` versions, the build configuration
+//! (`LARP_BUILD_CONFIG`), [`translation_settings`], replacement mode/open
+//! status, driver and host capabilities, static samplers, D3D12 DLLs, and
+//! global switches), while each entry also carries
+//! its own per-pipeline [`SCOPE`]-byte [`entry_scope`] (per-shader `rules_for`,
+//! per-shader replacement content identity, and `emit/rect.rs` when the
+//! pipeline uses rectangle geometry synthesis). Changes to optional shader
+//! subsystems, per-hash tables, replacement shaders, or `emit/rect.rs` thus
+//! invalidate and re-describe only the affected pipelines instead of dropping
+//! the entire manifest.
 //!
-//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
-//! identity (32 bytes), then records of 32 bytes: the title pipeline's key
-//! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
-//! record is ignored; of two records of one key the later wins. It is written
-//! whole, to a temporary name renamed over it, by whoever saves the list of
-//! creations (`super::blobs::save_created`), when something changed.
+//! The file, `warm-manifest-v2.bin` beside the blobs: [`MAGIC`], the
+//! identity (32 bytes), then records of 48 bytes: the title pipeline's key
+//! (16 bytes), its [`entry_scope`] (16 bytes), and its blob's name (16 bytes).
+//! A torn last record is ignored; of two records of one key the later wins.
+//! It is written whole, to a temporary name renamed over it, by whoever saves
+//! the list of creations (`super::blobs::save_created`), when something changed.
 //!
 //! `LARP_WARM_MANIFEST` (read as `larp_core::switch::word_in` reads a word):
 //! unset, empty, `1`, `on`, `true` or `yes` on; `0`, `off`, `false` or `no`
@@ -35,16 +37,17 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-const FILE: &str = "warm-manifest-v1.bin";
-const MAGIC: &[u8; 8] = b"VICMAN01";
+const FILE: &str = "warm-manifest-v2.bin";
+const MAGIC: &[u8; 8] = b"VICMAN02";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
-const VERSION: &[u8] = b"warm-manifest-v1";
+const VERSION: &[u8] = b"warm-manifest-v2";
 const IDENTITY: usize = 32;
+const SCOPE: usize = 16;
 const HEADER: usize = MAGIC.len() + IDENTITY;
-const RECORD: usize = 32;
+const RECORD: usize = 16 + SCOPE + 16;
 /// [`load`]'s word for a manifest of another identity.
 const STALE: &str = "another build's, replaced at the next save";
 
@@ -168,7 +171,8 @@ pub(crate) fn warm_decision(mode: Mode, warming: bool, listed: bool, on_disk: bo
 pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
 
-type Entries = HashMap<[u8; 16], [u8; 16]>;
+/// (key -> (entry_scope, blob_name)).
+type Entries = HashMap<[u8; 16], ([u8; SCOPE], [u8; 16])>;
 
 struct Loaded {
     mode: Mode,
@@ -191,9 +195,11 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
     loaded.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Reads the manifest of this build, if it is on (`make::listed`, before
-/// the listed pipelines are queued; until then every pipeline is made as
-/// without one). Hashes the executable, on the calling thread.
+/// Reads the manifest of this build beside the blobs, when on (`make::listed`, before
+/// the first pipeline is made; `LARP_WARM_MANIFEST`).
+///
+/// Nothing else waits on disk I/O until it reads the manifest first (by the time a device is
+/// created, this load runs on the calling thread).
 pub(crate) fn load() {
     if MANIFEST.get().is_some() {
         return;
@@ -208,7 +214,7 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
+    let identity = identity_now(dir);
     let path = dir.join(FILE);
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
@@ -247,40 +253,67 @@ pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
 }
 
-/// The blob's name the manifest has for the title pipeline with `key`.
-pub(crate) fn expected(key: &str) -> Option<String> {
+/// The blob's name the manifest has for the title pipeline with `key` when its
+/// [`entry_scope`] matches `scope`. Only computes `scope()` when `key` exists
+/// in the manifest.
+pub(crate) fn expected_with(key: &str, scope: impl FnOnce() -> [u8; SCOPE]) -> Option<String> {
     let loaded = MANIFEST.get()?;
     let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
-    Some(to_hex(&name))
+    let (stored_scope, name) = {
+        let state = state(loaded);
+        *state.entries.get(&key)?
+    };
+    (stored_scope == scope()).then(|| to_hex(&name))
 }
 
-/// The title pipeline with `key` was made, loaded or passed over under the
-/// blob's name `name` (`blobs::take_last_name`). A key or name that is not
-/// 32 lower-case hex digits is not kept. A name that holds this run's own
-/// static sampler places (`run_own`, `super::samplers::take_run_own`) is not
-/// kept either, and drops the key's entry: a later run never reads that blob,
-/// and would pass the pipeline over for an older one of another name.
-pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
+#[cfg(test)]
+fn expected_in_with(
+    entries: &Entries,
+    key: &str,
+    scope: impl FnOnce() -> [u8; SCOPE],
+) -> Option<String> {
+    let key = hex16(key)?;
+    let &(stored_scope, name) = entries.get(&key)?;
+    (stored_scope == scope()).then(|| to_hex(&name))
+}
+
+#[cfg(test)]
+fn expected_in(entries: &Entries, key: &str, scope: [u8; SCOPE]) -> Option<String> {
+    expected_in_with(entries, key, || scope)
+}
+
+/// The title pipeline with `key` and `scope` was made, loaded or passed over
+/// under the blob's name `name` (`blobs::take_last_name`). A key or name that
+/// is not 32 lower-case hex digits is not kept. A name that holds this run's
+/// own static sampler places (`run_own`, `super::samplers::take_run_own`) is
+/// not kept either, and drops the key's entry: a later run never reads that
+/// blob, and would pass the pipeline over for an older one of another name.
+pub(crate) fn note(key: &str, scope: [u8; SCOPE], name: Option<String>, run_own: bool) {
     let Some(loaded) = MANIFEST.get() else { return };
     let mut state = state(loaded);
-    if described_into(&mut state.entries, key, name.as_deref(), run_own) {
+    if described_into(&mut state.entries, key, scope, name.as_deref(), run_own) {
         state.dirty = true;
     }
 }
 
 /// [`note`] in `entries`; whether that changed them.
-fn described_into(entries: &mut Entries, key: &str, name: Option<&str>, run_own: bool) -> bool {
+fn described_into(
+    entries: &mut Entries,
+    key: &str,
+    scope: [u8; SCOPE],
+    name: Option<&str>,
+    run_own: bool,
+) -> bool {
     if run_own {
         return hex16(key).is_some_and(|key| entries.remove(&key).is_some());
     }
-    name.is_some_and(|name| note_into(entries, key, name))
+    name.is_some_and(|name| note_into(entries, key, scope, name))
 }
 
-/// Puts `key`'s `name` in `entries`; whether that changed them.
-fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
+/// Puts `key`'s `(scope, name)` in `entries`; whether that changed them.
+fn note_into(entries: &mut Entries, key: &str, scope: [u8; SCOPE], name: &str) -> bool {
     let (Some(key), Some(name)) = (hex16(key), hex16(name)) else { return false };
-    entries.insert(key, name) != Some(name)
+    entries.insert(key, (scope, name)) != Some((scope, name))
 }
 
 /// Drops the entry of the title pipeline with `key`.
@@ -316,13 +349,13 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
 pub(crate) fn flush() -> Option<io::Result<usize>> {
     let loaded = MANIFEST.get()?;
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    let entries: Vec<([u8; 16], [u8; 16])> = {
+    let entries: Vec<([u8; 16], [u8; SCOPE], [u8; 16])> = {
         let mut state = state(loaded);
         if !state.dirty {
             return None;
         }
         state.dirty = false;
-        state.entries.iter().map(|(k, v)| (*k, *v)).collect()
+        state.entries.iter().map(|(k, &(s, n))| (*k, s, n)).collect()
     };
     let count = entries.len();
     let bytes = encode(&loaded.identity, entries);
@@ -351,22 +384,24 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
     let mut entries = Entries::new();
     // `chunks_exact` leaves a torn last record out.
     for record in bytes[HEADER..].chunks_exact(RECORD) {
-        let (key, name) = record.split_at(16);
-        if let (Ok(key), Ok(name)) = (key.try_into(), name.try_into()) {
-            entries.insert(key, name);
+        let (key, rest) = record.split_at(16);
+        let (scope, name) = rest.split_at(SCOPE);
+        if let (Ok(key), Ok(scope), Ok(name)) = (key.try_into(), scope.try_into(), name.try_into()) {
+            entries.insert(key, (scope, name));
         }
     }
     Some(entries)
 }
 
 /// The file of `entries` (in sorted order, so that one content is one file).
-fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; SCOPE], [u8; 16])>) -> Vec<u8> {
     entries.sort_unstable();
     let mut bytes = Vec::with_capacity(HEADER + entries.len() * RECORD);
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(identity);
-    for (key, name) in entries {
+    for (key, scope, name) in entries {
         bytes.extend_from_slice(&key);
+        bytes.extend_from_slice(&scope);
         bytes.extend_from_slice(&name);
     }
     bytes
@@ -375,7 +410,7 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(format!("warm-manifest-v2.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -414,24 +449,73 @@ fn to_hex(bytes: &[u8; 16]) -> String {
     })
 }
 
+/// The `larp-gpu` source files that determine pipeline descriptions, root
+/// signatures, descriptor/sampler heap limits, shader replacement/caching, and
+/// blob names. Tested in `tests/pipeline_sources.rs` against `pipeline/` and
+/// `descriptor/` files and `crate::` imports.
+pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
+    ("bvh.rs", include_str!("../bvh.rs")),
+    ("byteviews.rs", include_str!("../byteviews.rs")),
+    ("descriptor.rs", include_str!("../descriptor.rs")),
+    ("descriptor/host.rs", include_str!("../descriptor/host.rs")),
+    ("descriptor/host/stripes.rs", include_str!("../descriptor/host/stripes.rs")),
+    ("descriptor/stage.rs", include_str!("../descriptor/stage.rs")),
+    ("draw.rs", include_str!("../draw.rs")),
+    ("formatviews.rs", include_str!("../formatviews.rs")),
+    ("halves.rs", include_str!("../halves.rs")),
+    ("indirect.rs", include_str!("../indirect.rs")),
+    ("nullviews.rs", include_str!("../nullviews.rs")),
+    ("pipeline.rs", include_str!("../pipeline.rs")),
+    ("pipeline/blobs.rs", include_str!("blobs.rs")),
+    ("pipeline/catalog.rs", include_str!("catalog.rs")),
+    ("pipeline/created.rs", include_str!("created.rs")),
+    ("pipeline/host.rs", include_str!("host.rs")),
+    ("pipeline/known.rs", include_str!("known.rs")),
+    ("pipeline/make.rs", include_str!("make.rs")),
+    ("pipeline/manifest.rs", include_str!("manifest.rs")),
+    ("pipeline/samplers.rs", include_str!("samplers.rs")),
+    ("primitive.rs", include_str!("../primitive.rs")),
+    ("resource.rs", include_str!("../resource.rs")),
+    ("root.rs", include_str!("../root.rs")),
+    ("rootsize.rs", include_str!("../rootsize.rs")),
+    ("rt.rs", include_str!("../rt.rs")),
+    ("sampler.rs", include_str!("../sampler.rs")),
+    ("shader_cache.rs", include_str!("../shader_cache.rs")),
+    ("shader_replace.rs", include_str!("../shader_replace.rs")),
+    ("signature.rs", include_str!("../signature.rs")),
+];
+
 /// What a blob's name follows from, beyond the title pipeline's key.
 #[derive(Clone)]
 struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
-    /// The executable's hash: the translator, the host's description of a
-    /// pipeline and every other compiled part.
-    exe: [u8; 32],
+    /// Digest of `larp-shader` core sources, `PIPELINE_SOURCES`, `Cargo.lock`,
+    /// the package version, and the `rustc` version.
+    sources: [u8; 32],
+    /// The build's configuration (`LARP_BUILD_CONFIG`, from `build.rs`): the
+    /// active features, target and target features, profile, opt-level and a
+    /// digest of the `rustc` flags. The same sources built another way can
+    /// lay pipelines out otherwise.
+    build_config: &'static str,
     /// The translation's settings ([`translation_settings`]); its sources
-    /// are in [`Parts::exe`].
+    /// and the package version are in [`Parts::sources`].
     translation: [u8; 32],
     diagnostics: bool,
-    /// The shader replacements (`crate::shader_replace::identity`).
+    sites_counted: bool,
+    /// The shader replacements mode/open status (`crate::shader_replace::mode_identity`).
     replacements: [u8; 32],
     /// The NVIDIA driver's version and whether the GPU is a Blackwell
     /// (they choose a replacement's variant).
     driver: Option<u32>,
     blackwell: bool,
+    /// Host GPU capabilities read by pipeline creation (`pipeline/host.rs`,
+    /// `pipeline/make.rs`) that alter PSO descriptions or pipeline selection.
+    mesh_shaders: bool,
+    depth_bounds: bool,
+    is_amd: bool,
+    /// A device known to lack native 16-bit ops refuses replacements that use them.
+    native_16bit_ops: Option<bool>,
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, as many of them as were
     /// placed, or unordered.
@@ -451,14 +535,24 @@ impl Parts {
         };
         part(VERSION);
         part(&self.dir);
-        part(&self.exe);
+        part(&self.sources);
+        part(self.build_config.as_bytes());
         part(&self.translation);
         part(&[u8::from(self.diagnostics)]);
+        part(&[u8::from(self.sites_counted)]);
         part(&self.replacements);
         let mut driver = vec![u8::from(self.driver.is_some())];
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
         driver.push(u8::from(self.blackwell));
         part(&driver);
+        part(&[u8::from(self.mesh_shaders)]);
+        part(&[u8::from(self.depth_bounds)]);
+        part(&[u8::from(self.is_amd)]);
+        part(&[match self.native_16bit_ops {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        }]);
         part(&self.samplers);
         for module in &self.modules {
             part(module);
@@ -472,30 +566,29 @@ impl Parts {
     }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
-        }
-    };
+/// This run's identity.
+fn identity_now(dir: &Path) -> [u8; IDENTITY] {
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
-        exe,
+        sources: *source_digest(),
+        build_config: env!("LARP_BUILD_CONFIG"),
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
-        replacements: crate::shader_replace::identity(),
+        sites_counted: larp_shader::emit::sites::counted(),
+        replacements: crate::shader_replace::mode_identity(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
+        mesh_shaders: host.is_some_and(|h| h.mesh_shaders()),
+        depth_bounds: host.is_some_and(|h| h.depth_bounds()),
+        is_amd: host.is_some_and(|h| h.is_amd()),
+        native_16bit_ops: crate::host::native_16bit_ops(),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
     };
-    Some(parts.identity())
+    parts.identity()
 }
 
 /// The settings a translation runs with, as the shader cache's identity
@@ -509,9 +602,8 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
-/// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file are in the executable's hash
-/// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
+/// whatever their prefix, so none is left to [`blob_env`]; the shader and
+/// pipeline sources plus package version live in [`Parts::sources`].
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
     translation_settings_for(larp_shader::emit::host_float_bits())
@@ -552,11 +644,110 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
+fn feed_bytes(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    hash.update(&(bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+fn feed_normalized_lf(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    let crlf = bytes.windows(2).filter(|w| w == b"\r\n").count();
+    hash.update(&((bytes.len() - crlf) as u64).to_le_bytes());
+    let mut i = 0;
+    let mut seg_start = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\r' && bytes[i + 1] == b'\n' {
+            if i > seg_start {
+                hash.update(&bytes[seg_start..i]);
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    if seg_start < bytes.len() {
+        hash.update(&bytes[seg_start..]);
+    }
+}
+
+fn rect_source_digest() -> &'static [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    DIGEST.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        feed_bytes(&mut hash, b"larp-warm-manifest-rect-v2");
+        feed_normalized_lf(&mut hash, larp_shader::rect_source().as_bytes());
+        *hash.finalize().as_bytes()
+    })
+}
+
+/// Per-pipeline scope digest stored inside each `warm-manifest-v2.bin` record:
+/// captures each stage's `larp_shader::emit::rules_for` digest, per-shader
+/// `shader_replace::entry_identity`, and `emit/rect.rs` when rectangle
+/// geometry synthesis applies.
+pub(crate) fn entry_scope(shaders: &[Arc<super::Shader>], uses_rect_gs: bool) -> [u8; SCOPE] {
+    entry_scope_parts(
+        shaders
+            .iter()
+            .map(|s| (s.stage, s.rules_digest(), s.replace_identity())),
+        uses_rect_gs,
+    )
+}
+
+fn entry_scope_parts<'a>(
+    stages: impl ExactSizeIterator<Item = (&'a str, &'a [u8; 32], &'a [u8; 32])>,
+    uses_rect_gs: bool,
+) -> [u8; SCOPE] {
     let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(*hash.finalize().as_bytes())
+    feed_bytes(&mut hash, b"larp-warm-manifest-entry-scope-v2");
+    hash.update(&(stages.len() as u64).to_le_bytes());
+    for (stage, rules, replace) in stages {
+        feed_bytes(&mut hash, stage.as_bytes());
+        hash.update(rules);
+        hash.update(replace);
+    }
+    hash.update(&[u8::from(uses_rect_gs)]);
+    if uses_rect_gs {
+        hash.update(rect_source_digest());
+    }
+    let digest = hash.finalize();
+    let mut scope = [0u8; SCOPE];
+    scope.copy_from_slice(&digest.as_bytes()[..SCOPE]);
+    scope
+}
+
+fn source_digest_from(
+    pkg_version: &str,
+    rustc_version: &str,
+    cargo_lock: &[u8],
+    shader_sources: &[&str],
+    pipeline_sources: &[(&str, &str)],
+) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    feed_bytes(&mut hash, b"larp-warm-manifest-core-sources-v2");
+    feed_bytes(&mut hash, pkg_version.as_bytes());
+    feed_bytes(&mut hash, rustc_version.as_bytes());
+    feed_normalized_lf(&mut hash, cargo_lock);
+    hash.update(&(shader_sources.len() as u64).to_le_bytes());
+    for src in shader_sources {
+        feed_normalized_lf(&mut hash, src.as_bytes());
+    }
+    hash.update(&(pipeline_sources.len() as u64).to_le_bytes());
+    for (path, text) in pipeline_sources {
+        feed_bytes(&mut hash, path.as_bytes());
+        feed_normalized_lf(&mut hash, text.as_bytes());
+    }
+    *hash.finalize().as_bytes()
+}
+
+fn source_digest() -> &'static [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    DIGEST.get_or_init(|| {
+        source_digest_from(
+            env!("CARGO_PKG_VERSION"),
+            env!("LARP_RUSTC_VERSION"),
+            include_bytes!("../../../../Cargo.lock"),
+            larp_shader::sources(),
+            PIPELINE_SOURCES,
+        )
+    })
 }
 
 /// The loaded module `name`: its path and the bytes of its file, or that it
@@ -632,12 +823,18 @@ mod tests {
     fn parts() -> Parts {
         Parts {
             dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
-            exe: [1; 32],
+            sources: [1; 32],
+            build_config: "features=;target=x86_64-pc-windows-msvc;profile=release",
             translation: [2; 32],
             diagnostics: false,
+            sites_counted: false,
             replacements: [3; 32],
             driver: Some(61664),
             blackwell: false,
+            mesh_shaders: false,
+            depth_bounds: false,
+            is_amd: false,
+            native_16bit_ops: None,
             samplers: b"title places".to_vec(),
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
@@ -684,15 +881,22 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 15] = [
+        let flips: [(&str, Flip); 22] = [
             ("dir", |p| p.dir.push(b'2')),
-            ("exe", |p| p.exe[31] ^= 1),
+            ("sources", |p| p.sources[31] ^= 1),
+            ("build config", |p| p.build_config = "features=diagnostics;profile=release"),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("diagnostics", |p| p.diagnostics = true),
+            ("sites counted", |p| p.sites_counted = true),
             ("replacements", |p| p.replacements[5] ^= 1),
             ("driver version", |p| p.driver = Some(61665)),
             ("driver unknown", |p| p.driver = None),
             ("blackwell", |p| p.blackwell = true),
+            ("mesh shaders", |p| p.mesh_shaders = true),
+            ("depth bounds", |p| p.depth_bounds = true),
+            ("is amd", |p| p.is_amd = true),
+            ("native 16-bit supported", |p| p.native_16bit_ops = Some(true)),
+            ("native 16-bit unsupported", |p| p.native_16bit_ops = Some(false)),
             // The static samplers' places: part of the list, or no order kept.
             ("samplers in part", |p| {
                 p.samplers.extend(25u32.to_le_bytes())
@@ -733,7 +937,7 @@ mod tests {
     #[test]
     fn changing_runtime_knobs_reuses_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
         for (key, value) in [
             ("LARP_TRACY_FINE", "1"),
             ("LARP_TRACY_WAIT", "10"),
@@ -744,7 +948,7 @@ mod tests {
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
-            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
         }
     }
 
@@ -756,7 +960,7 @@ mod tests {
     #[test]
     fn input_mapping_and_prompts_keep_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
         for (key, value) in [
             ("LARP_CONTROLS", "mnk"),
             ("LARP_CONTROLS", "pad"),
@@ -771,7 +975,7 @@ mod tests {
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
-            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
         }
         // A description input still changes the identity.
         let mut changed = base.clone();
@@ -812,14 +1016,14 @@ mod tests {
     #[test]
     fn changing_the_input_script_reuses_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), vec![(name(1), name(9), name(2))]);
         for key in ["LARP_INPUT_SCRIPT", "Larp_Input_Script"] {
             for path in ["C:/runs/a/input.route", "C:/runs/b/input.route", ""] {
                 let mut scripted = base.clone();
                 scripted.env.extend(blob_env([(OsString::from(key), OsString::from(path))].into_iter()));
                 let entries = decode(&bytes, &scripted.identity())
                     .unwrap_or_else(|| panic!("{key}={path:?} invalidated the manifest"));
-                assert_eq!(entries.get(&name(1)), Some(&name(2)));
+                assert_eq!(entries.get(&name(1)), Some(&(name(9), name(2))));
             }
         }
         let mut longer = base.clone();
@@ -855,7 +1059,7 @@ mod tests {
     #[test]
     fn moving_larps_own_folders_reuses_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), vec![(name(1), [4u8; SCOPE], name(2))]);
         let mut moved = base.clone();
         moved.env.extend(blob_env(
             [
@@ -868,7 +1072,7 @@ mod tests {
             .map(|(k, v)| (OsString::from(k), OsString::from(v))),
         ));
         let entries = decode(&bytes, &moved.identity()).expect("a folder invalidated the manifest");
-        assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        assert_eq!(entries.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
         // A shader replacement folder still does.
         let mut replaced = base.clone();
         replaced.env.extend(blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from("D:\\r"))].into_iter()));
@@ -882,10 +1086,11 @@ mod tests {
     #[test]
     fn the_file_round_trips_and_reads_safely() {
         let identity = [7u8; IDENTITY];
-        let entries = vec![(name(1), name(2)), (name(3), name(4)), (name(5), name(6))];
+        let scope = [11u8; SCOPE];
+        let entries = vec![(name(1), scope, name(2)), (name(3), scope, name(4)), (name(5), scope, name(6))];
         let bytes = encode(&identity, entries.clone());
         assert_eq!(bytes.len(), HEADER + 3 * RECORD);
-        let expected: Entries = entries.iter().copied().collect();
+        let expected: Entries = entries.iter().map(|&(k, s, n)| (k, (s, n))).collect();
         assert_eq!(decode(&bytes, &identity), Some(expected.clone()));
         // Sorted: one content is one file.
         assert_eq!(bytes, encode(&identity, entries.iter().rev().copied().collect()));
@@ -906,8 +1111,9 @@ mod tests {
         // Of two records of one key, the later wins.
         let mut twice = bytes.clone();
         twice.extend_from_slice(&name(3));
+        twice.extend_from_slice(&[22u8; SCOPE]);
         twice.extend_from_slice(&name(9));
-        assert_eq!(decode(&twice, &identity).unwrap().get(&name(3)), Some(&name(9)));
+        assert_eq!(decode(&twice, &identity).unwrap().get(&name(3)), Some(&([22u8; SCOPE], name(9))));
 
         // Written whole and read back.
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
@@ -925,10 +1131,11 @@ mod tests {
     fn only_32_hex_digit_keys_and_names_are_kept() {
         let key = "0123456789abcdef0123456789abcdef";
         let name = "fedcba9876543210fedcba9876543210";
+        let scope = [5u8; SCOPE];
         assert_eq!(hex16(key).map(|b| to_hex(&b)).as_deref(), Some(key));
         let mut entries = Entries::new();
-        assert!(note_into(&mut entries, key, name));
-        assert!(!note_into(&mut entries, key, name), "the same entry is no change");
+        assert!(note_into(&mut entries, key, scope, name));
+        assert!(!note_into(&mut entries, key, scope, name), "the same entry is no change");
         for bad in [
             "",
             "abc",
@@ -939,11 +1146,11 @@ mod tests {
             "0123456789abcdef0123456789abcdé",
         ] {
             assert_eq!(hex16(bad), None, "{bad:?}");
-            assert!(!note_into(&mut entries, bad, name));
-            assert!(!note_into(&mut entries, key, bad));
+            assert!(!note_into(&mut entries, bad, scope, name));
+            assert!(!note_into(&mut entries, key, scope, bad));
         }
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries.get(&hex16(key).unwrap()).map(to_hex).as_deref(), Some(name));
+        assert_eq!(entries.get(&hex16(key).unwrap()).map(|(_, n)| to_hex(n)).as_deref(), Some(name));
     }
 
     /// A name with this run's own static sampler places (`super::samplers`)
@@ -954,17 +1161,61 @@ mod tests {
         let key = "0123456789abcdef0123456789abcdef";
         let name = "fedcba9876543210fedcba9876543210";
         let later = "00112233445566778899aabbccddeeff";
+        let scope = [6u8; SCOPE];
         let mut entries = Entries::new();
-        assert!(!described_into(&mut entries, key, Some(name), true), "nothing to drop");
+        assert!(!described_into(&mut entries, key, scope, Some(name), true), "nothing to drop");
         assert!(entries.is_empty());
-        assert!(described_into(&mut entries, key, Some(name), false));
-        assert!(!described_into(&mut entries, key, None, false), "no name leaves the entry");
-        assert_eq!(entries.get(&hex16(key).unwrap()).map(to_hex).as_deref(), Some(name));
+        assert!(described_into(&mut entries, key, scope, Some(name), false));
+        assert!(!described_into(&mut entries, key, scope, None, false), "no name leaves the entry");
+        assert_eq!(entries.get(&hex16(key).unwrap()).map(|(_, n)| to_hex(n)).as_deref(), Some(name));
         // Described again under this run's own name: the older entry goes.
-        assert!(described_into(&mut entries, key, Some(later), true));
+        assert!(described_into(&mut entries, key, scope, Some(later), true));
         assert!(entries.is_empty());
-        assert!(!described_into(&mut entries, key, None, true));
-        assert!(!described_into(&mut entries, "not a key", Some(name), true));
+        assert!(!described_into(&mut entries, key, scope, None, true));
+        assert!(!described_into(&mut entries, "not a key", scope, Some(name), true));
+    }
+
+    #[test]
+    fn scoped_invalidation_keeps_unaffected_pipelines_warm() {
+        let key_a = "0123456789abcdef0123456789abcdef";
+        let key_b = "11223344556677889900aabbccddeeff";
+        let blob_a_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let blob_a_new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let blob_b = "cccccccccccccccccccccccccccccccc";
+
+        let s_a_old = entry_scope_parts([("compute", &[1u8; 32], &[0u8; 32])].into_iter(), false);
+        let s_a_new = entry_scope_parts([("compute", &[2u8; 32], &[0u8; 32])].into_iter(), false);
+        let s_b = entry_scope_parts([("pixel", &[9u8; 32], &[0u8; 32])].into_iter(), false);
+        assert_ne!(s_a_old, s_a_new);
+
+        let rect_off = entry_scope_parts([("vertex", &[3u8; 32], &[0u8; 32])].into_iter(), false);
+        let rect_on = entry_scope_parts([("vertex", &[3u8; 32], &[0u8; 32])].into_iter(), true);
+        assert_ne!(rect_off, rect_on);
+
+        let mut entries = Entries::new();
+        assert!(note_into(&mut entries, key_a, s_a_old, blob_a_old));
+        assert!(note_into(&mut entries, key_b, s_b, blob_b));
+
+        // Missing key returns None without evaluating scope().
+        let key_missing = "2233445566778899aabbccddeeff0011";
+        let mut scope_called = false;
+        assert_eq!(
+            expected_in_with(&entries, key_missing, || {
+                scope_called = true;
+                s_b
+            }),
+            None
+        );
+        assert!(!scope_called, "absent manifest key must not compute entry_scope");
+
+        // Pipeline A misses under `s_a_new`, while unaffected pipeline B still hits.
+        assert_eq!(expected_in(&entries, key_a, s_a_new), None);
+        assert_eq!(expected_in(&entries, key_b, s_b).as_deref(), Some(blob_b));
+
+        // Updating A writes its new (scope, blob) without perturbing B.
+        assert!(note_into(&mut entries, key_a, s_a_new, blob_a_new));
+        assert_eq!(expected_in(&entries, key_a, s_a_new).as_deref(), Some(blob_a_new));
+        assert_eq!(expected_in(&entries, key_b, s_b).as_deref(), Some(blob_b));
     }
 
     #[test]
@@ -1001,8 +1252,256 @@ mod tests {
             assert_eq!(mode(on), Mode::On, "{on:?}");
         }
         // Not one of the words: warned of, and on.
+        assert_eq!(mode(Some("1")), Mode::On);
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
+        }
+    }
+
+    #[test]
+    fn source_digest_is_deterministic_and_non_zero() {
+        let a = *source_digest();
+        let b = *source_digest();
+        assert_eq!(a, b);
+        assert_ne!(a, [0; 32]);
+    }
+
+    #[test]
+    fn source_digest_normalizes_crlf_to_lf() {
+        let mut h_lf = blake3::Hasher::new();
+        let mut h_crlf = blake3::Hasher::new();
+        feed_normalized_lf(&mut h_lf, b"fn f() {\n    let x = 1;\n}\n");
+        feed_normalized_lf(&mut h_crlf, b"fn f() {\r\n    let x = 1;\r\n}\r\n");
+        assert_eq!(h_lf.finalize().as_bytes(), h_crlf.finalize().as_bytes());
+    }
+
+    #[test]
+    fn build_config_changes_the_identity() {
+        // Same sources, `Cargo.lock` and `rustc`, built another way: no file of
+        // one build is read by the other.
+        let configs = [
+            "features=;target=x86_64-pc-windows-msvc;profile=release;opt-level=3;target-features=;rustflags=0",
+            "features=diagnostics;target=x86_64-pc-windows-msvc;profile=release;opt-level=3;target-features=;rustflags=0",
+            "features=;target=x86_64-unknown-linux-gnu;profile=release;opt-level=3;target-features=;rustflags=0",
+            "features=;target=x86_64-pc-windows-msvc;profile=debug;opt-level=0;target-features=;rustflags=0",
+            "features=;target=x86_64-pc-windows-msvc;profile=release;opt-level=3;target-features=avx2;rustflags=0",
+            "features=;target=x86_64-pc-windows-msvc;profile=release;opt-level=3;target-features=;rustflags=1",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for config in configs {
+            let mut p = parts();
+            p.build_config = config;
+            assert!(seen.insert(p.identity()), "{config} shares an identity");
+        }
+        // This build's own configuration names each input.
+        let own = env!("LARP_BUILD_CONFIG");
+        for key in ["features=", ";target=", ";profile=", ";opt-level=", ";target-features=", ";rustflags="] {
+            assert!(own.contains(key), "`LARP_BUILD_CONFIG` lacks {key}: {own}");
+        }
+        assert!(!own.contains(";target=;"), "`LARP_BUILD_CONFIG` has no target: {own}");
+        assert_eq!(
+            own.contains("diagnostics"),
+            cfg!(feature = "diagnostics"),
+            "`LARP_BUILD_CONFIG` features follow the build's: {own}"
+        );
+    }
+
+    #[test]
+    fn rustc_version_is_captured() {
+        let ver = env!("LARP_RUSTC_VERSION");
+        assert!(!ver.is_empty());
+        assert_ne!(ver, "unknown");
+    }
+
+    #[test]
+    fn source_digest_boundary_preserves_unrelated_rebuilds_and_invalidates_included_inputs() {
+        // (a) `source_digest()` hashes the exact live build inputs through `source_digest_from`.
+        let live_digest = source_digest_from(
+            env!("CARGO_PKG_VERSION"),
+            env!("LARP_RUSTC_VERSION"),
+            include_bytes!("../../../../Cargo.lock"),
+            larp_shader::sources(),
+            PIPELINE_SOURCES,
+        );
+        assert_eq!(live_digest, *source_digest());
+
+        // `PIPELINE_SOURCES` only tracks `larp-gpu` modules, never `larp-hle` or other crates.
+        for &(path, _) in PIPELINE_SOURCES {
+            assert!(!path.contains("larp-hle"), "unexpected non-gpu path: {path}");
+            assert!(!path.starts_with("../"), "unexpected out-of-crate path: {path}");
+            assert!(path.ends_with(".rs"), "expected rust source path: {path}");
+        }
+
+        // (b) An unrelated rebuild (e.g. an HLE/audio/input-only change) leaves all
+        // included digest inputs untouched, keeping `Parts::identity()` and the manifest.
+        let pkg_version = "0.1.0";
+        let rustc_version = "rustc 1.85.0 (000000000 2025-01-01)";
+        let cargo_lock = b"version = 4\n[[package]]\nname = \"larp-gpu\"\n";
+        let shader_sources = ["fn emit_a() {}\n", "fn emit_b() {}\n"];
+        let pipeline_sources = [
+            ("pipeline/host.rs", "fn host() {}\n"),
+            ("pipeline/known.rs", "fn known() {}\n"),
+        ];
+
+        let base_digest = source_digest_from(
+            pkg_version,
+            rustc_version,
+            cargo_lock,
+            &shader_sources,
+            &pipeline_sources,
+        );
+        let mut base = parts();
+        base.sources = base_digest;
+        let bytes = encode(
+            &base.identity(),
+            vec![(name(1), [4u8; SCOPE], name(2)), (name(3), [4u8; SCOPE], name(4))],
+        );
+
+        let rebuilt_digest = source_digest_from(
+            pkg_version,
+            rustc_version,
+            cargo_lock,
+            &shader_sources,
+            &pipeline_sources,
+        );
+        assert_eq!(rebuilt_digest, base_digest);
+        let mut rebuilt = base.clone();
+        rebuilt.sources = rebuilt_digest;
+        assert_eq!(rebuilt.identity(), base.identity());
+        let decoded = decode(&bytes, &rebuilt.identity())
+            .expect("unrelated rebuild invalidated the warm manifest");
+        assert_eq!(decoded.get(&name(1)), Some(&([4u8; SCOPE], name(2))));
+        assert_eq!(decoded.get(&name(3)), Some(&([4u8; SCOPE], name(4))));
+
+        // (c) Mutating any included input changes both the digest and `Parts::identity()`
+        // and invalidates the encoded warm manifest.
+        let cases: [(&str, [u8; 32]); 10] = [
+            (
+                "pkg_version",
+                source_digest_from(
+                    "0.1.1",
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "rustc_version",
+                source_digest_from(
+                    pkg_version,
+                    "rustc 1.86.0 (111111111 2025-02-01)",
+                    cargo_lock,
+                    &shader_sources,
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "cargo_lock",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    b"version = 4\n[[package]]\nname = \"larp-gpu\"\nversion = \"0.2.0\"\n",
+                    &shader_sources,
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "shader_sources content",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &["fn emit_a() { let _ = 1; }\n", "fn emit_b() {}\n"],
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "shader_sources added",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &["fn emit_a() {}\n", "fn emit_b() {}\n", "fn emit_c() {}\n"],
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "shader_sources removed",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &["fn emit_a() {}\n"],
+                    &pipeline_sources,
+                ),
+            ),
+            (
+                "pipeline_sources path",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &[
+                        ("pipeline/host_alt.rs", "fn host() {}\n"),
+                        ("pipeline/known.rs", "fn known() {}\n"),
+                    ],
+                ),
+            ),
+            (
+                "pipeline_sources content",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &[
+                        ("pipeline/host.rs", "fn host() {}\n"),
+                        ("pipeline/known.rs", "fn known() { let _ = 1; }\n"),
+                    ],
+                ),
+            ),
+            (
+                "pipeline_sources added",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &[
+                        ("pipeline/host.rs", "fn host() {}\n"),
+                        ("pipeline/known.rs", "fn known() {}\n"),
+                        ("pipeline/extra.rs", "fn extra() {}\n"),
+                    ],
+                ),
+            ),
+            (
+                "pipeline_sources removed",
+                source_digest_from(
+                    pkg_version,
+                    rustc_version,
+                    cargo_lock,
+                    &shader_sources,
+                    &[("pipeline/host.rs", "fn host() {}\n")],
+                ),
+            ),
+        ];
+
+        let mut seen_digests = std::collections::HashSet::from([base_digest]);
+        let mut seen_identities = std::collections::HashSet::from([base.identity()]);
+        for (label, changed_digest) in cases {
+            assert_ne!(changed_digest, base_digest, "{label} did not change source_digest_from");
+            assert!(seen_digests.insert(changed_digest), "{label} collided on source_digest_from");
+            let mut changed = base.clone();
+            changed.sources = changed_digest;
+            let changed_identity = changed.identity();
+            assert_ne!(changed_identity, base.identity(), "{label} did not change identity");
+            assert!(seen_identities.insert(changed_identity), "{label} collided on identity");
+            assert!(
+                decode(&bytes, &changed_identity).is_none(),
+                "{label} failed to invalidate the warm manifest"
+            );
         }
     }
 }

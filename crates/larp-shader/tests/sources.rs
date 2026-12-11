@@ -305,3 +305,17 @@ fn only_modules_declared_for_tests_are_left_out() {
     let tests = std::fs::read_to_string(src.join("emit/buffer_tests.rs")).unwrap();
     assert!(!sources.iter().any(|s| *s == tests), "buffer tests in the translator's key");
 }
+
+/// The warm manifest keys a rectangle-drawing pipeline by `emit/rect.rs`
+/// (`larp-gpu` `pipeline::manifest::entry_scope`); every other translator
+/// input reaches it through `sources` or, per program, `emit::rules_for`.
+#[test]
+fn rect_source_is_emit_rect_and_auxiliary() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let on_disk = std::fs::read_to_string(src.join("emit/rect.rs")).unwrap();
+    let rect = larp_shader::rect_source();
+    assert_eq!(rect, on_disk);
+    assert!(larp_shader::aux_sources().contains(&rect), "`emit/rect.rs` is auxiliary");
+    assert!(!larp_shader::sources().contains(&rect), "`emit/rect.rs` is not a core source");
+    assert!(!larp_shader::scoped_sources().contains(&rect), "`emit/rect.rs` is not scoped");
+}
