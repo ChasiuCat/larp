@@ -391,6 +391,17 @@ enum HandleSig {
     Call(u32, Vec<HandleSig>),
 }
 
+impl HandleSig {
+    fn nodes(&self) -> usize {
+        match self {
+            Self::Bin(_, _, a, b) => 1 + a.nodes() + b.nodes(),
+            Self::Cast(_, _, a) | Self::Extract(a, _) => 1 + a.nodes(),
+            Self::Call(_, args) => 1 + args.iter().map(Self::nodes).sum::<usize>(),
+            _ => 1,
+        }
+    }
+}
+
 /// The comparison that holds exactly when `p` does not (floats 0-15,
 /// integers 32-41).
 fn opposite(p: u8) -> u8 {
@@ -1663,7 +1674,25 @@ impl Module {
 
     /// [`HOIST`]: the [`HandleSig`] of `v`, looking through at most
     /// `rem_depth` instructions [`Self::hoistable_index`] takes.
-    fn handle_sig(&self, v: V, rem_depth: u8, memo: &mut [Option<HandleSig>]) -> Option<HandleSig> {
+    fn handle_sig(
+        &self,
+        v: V,
+        rem_depth: u8,
+        memo: &mut [Option<HandleSig>],
+        remaining: &mut usize,
+    ) -> Option<HandleSig> {
+        if let V::Inst(op) = v
+            && rem_depth > 0 && self.hoistable_index(op)
+        {
+            if let Some(cached) = &memo[op as usize] {
+                *remaining = remaining.checked_sub(cached.nodes())?;
+                return Some(cached.clone());
+            }
+            let sig = self.inst_handle_sig_bounded(op, rem_depth - 1, memo, remaining)?;
+            memo[op as usize] = Some(sig.clone());
+            return Some(sig);
+        }
+        *remaining = remaining.checked_sub(1)?;
         Some(match v {
             V::Global(g) => HandleSig::Global(g),
             V::Func(f) => HandleSig::Func(f),
@@ -1671,17 +1700,7 @@ impl Module {
                 Some((bits, k)) => HandleSig::Int(bits, k),
                 None => HandleSig::Const(c),
             },
-            V::Inst(op) => {
-                if rem_depth == 0 || !self.hoistable_index(op) {
-                    return Some(HandleSig::Inst(op));
-                }
-                if let Some(cached) = &memo[op as usize] {
-                    return Some(cached.clone());
-                }
-                let sig = self.inst_handle_sig(op, rem_depth - 1, memo)?;
-                memo[op as usize] = Some(sig.clone());
-                sig
-            }
+            V::Inst(op) => HandleSig::Inst(op),
         })
     }
 
@@ -1692,11 +1711,24 @@ impl Module {
         rem_depth: u8,
         memo: &mut [Option<HandleSig>],
     ) -> Option<HandleSig> {
+        // A shared index DAG can expand exponentially even at a fixed recursion
+        // depth. Charge cached subtrees too, before cloning them.
+        self.inst_handle_sig_bounded(i, rem_depth, memo, &mut 256)
+    }
+
+    fn inst_handle_sig_bounded(
+        &self,
+        i: u32,
+        rem_depth: u8,
+        memo: &mut [Option<HandleSig>],
+        remaining: &mut usize,
+    ) -> Option<HandleSig> {
+        *remaining = remaining.checked_sub(1)?;
         let inst = &self.insts[i as usize];
         Some(match &inst.op {
             Op::Bin(op, a, b) => {
-                let mut sa = self.handle_sig(*a, rem_depth, memo)?;
-                let mut sb = self.handle_sig(*b, rem_depth, memo)?;
+                let mut sa = self.handle_sig(*a, rem_depth, memo, remaining)?;
+                let mut sb = self.handle_sig(*b, rem_depth, memo, remaining)?;
                 let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
                     && self.int_bits(inst.ty).is_some();
                 if commutes && sb < sa {
@@ -1705,17 +1737,17 @@ impl Module {
                 HandleSig::Bin(*op as u8, inst.ty, Box::new(sa), Box::new(sb))
             }
             Op::Cast(op, a) => {
-                let sa = self.handle_sig(*a, rem_depth, memo)?;
+                let sa = self.handle_sig(*a, rem_depth, memo, remaining)?;
                 HandleSig::Cast(*op as u8, inst.ty, Box::new(sa))
             }
             Op::Extract(a, n) => {
-                let sa = self.handle_sig(*a, rem_depth, memo)?;
+                let sa = self.handle_sig(*a, rem_depth, memo, remaining)?;
                 HandleSig::Extract(Box::new(sa), *n)
             }
             Op::Call(f, args) => {
                 let mut sargs = Vec::with_capacity(args.len());
                 for &a in args {
-                    sargs.push(self.handle_sig(a, rem_depth, memo)?);
+                    sargs.push(self.handle_sig(a, rem_depth, memo, remaining)?);
                 }
                 HandleSig::Call(*f, sargs)
             }
@@ -1846,14 +1878,16 @@ impl Module {
         };
 
         let mut handles: Vec<(u32, usize, HandleSig)> = Vec::new();
-        let mut groups: FxHashMap<HandleSig, Vec<usize>> = FxHashMap::default();
+        let mut groups: FxHashMap<HandleSig, usize> = FxHashMap::default();
         let mut sig_memo: Vec<Option<HandleSig>> = vec![None; self.insts.len()];
         for &b in &tree.order {
             for &i in &self.blocks[b].body {
                 if uniform(self, i)
                     && let Some(sig) = self.inst_handle_sig(i, 16, &mut sig_memo)
                 {
-                    groups.entry(sig.clone()).or_default().push(b);
+                    groups.entry(sig.clone())
+                        .and_modify(|dom| *dom = common(*dom, b))
+                        .or_insert(b);
                     handles.push((i, b, sig));
                 }
             }
@@ -1894,13 +1928,10 @@ impl Module {
             let mut goal: Option<usize> = None;
             // The same handle made in other blocks: their common dominator,
             // where every value it is made from is already made.
-            if let Some(group) = groups.get(&sig)
-                && group.iter().any(|&other| other != b)
+            if let Some(&lca) = groups.get(&sig)
+                && min_d <= depth[lca] && depth[lca] < depth[b]
             {
-                let lca = group.iter().fold(b, |lca, &other| common(lca, other));
-                if min_d <= depth[lca] && depth[lca] < depth[b] {
-                    goal = Some(lca);
-                }
+                goal = Some(lca);
             }
             // Out of every loop whose blocks make none of its values.
             for (header, in_loop) in &loops {
@@ -7182,12 +7213,38 @@ mod tests {
     }
 
     #[test]
+    fn hoist_bounds_shared_index_signatures_across_handles() {
+        let Diamond { k: Kit { mut m, .. }, x, then, .. } = diamond();
+        let h = heap_fns(&mut m);
+        let mut index = x;
+        let mut handles = Vec::new();
+        for _ in 0..48 {
+            index = m.bin(then, Bin::Add, index, index);
+            let V::Inst(handle) = m.call(then, h.heap, vec![h.op_heap, index, h.no, h.no]) else {
+                panic!("expected a handle instruction");
+            };
+            handles.push(handle);
+        }
+        let mut memo = vec![None; m.insts.len()];
+        let mut skipped = 0;
+        for handle in handles {
+            if let Some(sig) = m.inst_handle_sig(handle, 16, &mut memo) {
+                assert!(sig.nodes() <= 256, "shared index expanded beyond the signature budget");
+            } else {
+                skipped += 1;
+            }
+        }
+        assert!(skipped > 0, "oversized index signatures must be skipped");
+    }
+
+    #[test]
     fn hoist_is_bit_128_and_127_runs_every_other_pass() {
         assert_eq!(HOIST, 128);
         assert_eq!((DEAD | FOLD | REUSE | FACTS | LOADS | FIRST | FIXED) & HOIST, 0);
         assert_eq!(MODULE & HOIST, HOIST);
         assert_eq!(ALL, 255);
-        assert_eq!(crate::emit::parse_shader_opt(None), ALL);
+        assert_eq!(crate::emit::parse_shader_opt(None), ALL & !HOIST);
+        assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), ALL & !HOIST);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")), ALL & !HOIST);
         assert_eq!(crate::emit::parse_shader_opt(Some("0x80")), HOIST);
 
@@ -7208,9 +7265,9 @@ mod tests {
         let without = k.m.write();
 
         let (mut k, _, chain) = build();
-        k.m.optimise(crate::emit::parse_shader_opt(None) & MODULE);
+        k.m.optimise(crate::emit::parse_shader_opt(Some("255")) & MODULE);
         for v in chain {
-            assert_eq!(home(&k.m, v), Some(k.b), "{v:?} must leave the loop by default");
+            assert_eq!(home(&k.m, v), Some(k.b), "{v:?} must leave the loop when explicitly enabled");
         }
         assert_ne!(k.m.write(), without);
     }
