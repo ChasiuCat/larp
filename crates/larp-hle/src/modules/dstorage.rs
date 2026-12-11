@@ -1227,6 +1227,9 @@ impl Request {
 /// request is still queued or running.
 struct QueuedRequest {
     request: Request,
+    /// Tests only: a stand-in file address, which holds no reference.
+    #[cfg(test)]
+    unheld: bool,
 }
 
 impl QueuedRequest {
@@ -1234,12 +1237,27 @@ impl QueuedRequest {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
         }
-        Self { request }
+        Self {
+            request,
+            #[cfg(test)]
+            unheld: false,
+        }
+    }
+
+    /// Tests only: a request whose source is a stand-in file address, so no
+    /// reference is taken or released.
+    #[cfg(test)]
+    fn unheld(request: Request) -> Self {
+        Self { request, unheld: true }
     }
 
     /// Releases the held file reference early (outside the scheduler lock and
     /// before status completion is published).
     fn release_file(&mut self) {
+        #[cfg(test)]
+        if self.unheld {
+            return;
+        }
         if let Some(file) = self.request.file_source() {
             self.request.source = std::ptr::null();
             release(file);
@@ -2195,7 +2213,7 @@ mod queue_tests {
     }
 
     fn push_request(lanes: &mut Lanes, id: u64, request: Request) {
-        lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Read(request, None));
+        lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Read(QueuedRequest::unheld(request), None));
         lanes.submit(id);
     }
 
