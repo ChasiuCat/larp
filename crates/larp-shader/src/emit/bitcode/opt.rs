@@ -1700,10 +1700,9 @@ impl Module {
                 let full = self.funcs[*f as usize].name.as_str();
                 let name = full.strip_prefix("dx.op.").unwrap_or(full);
                 match name {
-                    // A constant buffer's row at a constant index only.
-                    name if name.starts_with("cbufferLoadLegacy") => {
-                        args.get(2).is_some_and(|&ix| self.int_k(ix).is_some())
-                    }
+                    // A constant row does not prove that the CBV is accessible
+                    // above the branch or loop guard protecting the load.
+                    name if name.starts_with("cbufferLoadLegacy") => false,
                     name if name.starts_with("createHandleForLib")
                         || name == "createHandleFromBinding" =>
                     {
@@ -4589,12 +4588,12 @@ mod tests {
         }
     }
 
-    /// A uniform heap handle in `b` indexed by `cbuffer[row] + 4` clamped to
-    /// 63, annotated and stored: the row read, the sum, the clamp, the
-    /// handle and its annotation.
+    /// A uniform heap handle in `b` indexed by an entry-block `cbuffer[row]`
+    /// plus 4, clamped to 63, annotated and stored. The CBV load is already
+    /// available above the branch; only its pure index computations move.
     fn heap_handle(m: &mut Module, h: &Heap, b: usize, row: V, writes: V) -> [V; 5] {
         let (slot, off, limit) = (m.i32(0), m.i32(4), m.i32(63));
-        let r = m.call(b, h.cb, vec![h.op_cb, slot, row]);
+        let r = m.call(0, h.cb, vec![h.op_cb, slot, row]);
         let sum = m.bin(b, Bin::Add, r, off);
         let idx = m.call(b, h.clamp, vec![h.op_umin, sum, limit]);
         let handle = m.call(b, h.heap, vec![h.op_heap, idx, h.no, h.no]);
@@ -7789,9 +7788,9 @@ mod tests {
             assert!(home(&m, v).is_none_or(|b| b == entry), "{v:?} must leave the branch");
         }
         assert_eq!(home(&m, shared), Some(entry));
-        assert_eq!(home(&m, r_one), Some(then));
+        assert_eq!(home(&m, r_one), Some(entry));
         assert_eq!(home(&m, h_one), Some(then));
-        assert_eq!(home(&m, r_two), Some(other));
+        assert_eq!(home(&m, r_two), Some(entry));
         assert_eq!(home(&m, h_two), Some(other));
         assert_eq!(home(&m, h_nu), Some(then));
         for (v, b) in stays {
@@ -7866,12 +7865,36 @@ mod tests {
         }
 
         m.optimise(HOIST | REUSE | DEAD);
-        for v in single {
+        assert_eq!(home(&m, single[0]), Some(0));
+        for v in single.into_iter().skip(1) {
             assert_eq!(home(&m, v), Some(then), "{v:?} must stay in its branch");
         }
         for (v, b) in stays {
             assert_eq!(home(&m, v), Some(b), "{v:?} must stay in its branch");
         }
+        m.write();
+    }
+
+    #[test]
+    fn hoist_keeps_cbv_load_below_a_loop_entry_guard() {
+        let Kit { mut m, b: entry, reads, writes } = kit();
+        let h = heap_fns(&mut m);
+        let zero = m.i32(0);
+        let x = m.call(entry, reads, vec![zero, zero]);
+        let cbv = m.call(entry, h.heap, vec![h.op_heap, x, h.no, h.no]);
+        let (header, body, exit) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(entry, Term::Br(header));
+        let condition = m.cmp(header, pred::IULT, x, zero);
+        m.terminate(header, Term::CondBr(condition, body, exit));
+        let row = m.call(body, h.cb, vec![h.op_cb, cbv, zero]);
+        let derived = m.call(body, h.heap, vec![h.op_heap, row, h.no, h.no]);
+        m.call(body, writes, vec![derived, zero]);
+        m.terminate(body, Term::Br(header));
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(ALL);
+        assert_eq!(home(&m, row), Some(body), "CBV access must remain below its entry guard");
+        assert_eq!(home(&m, derived), Some(body));
         m.write();
     }
 
@@ -7922,7 +7945,8 @@ mod tests {
         };
         let (mut k, head, chain) = build();
         k.m.optimise(crate::emit::parse_shader_opt(Some("127")) & MODULE);
-        for v in chain {
+        assert_eq!(home(&k.m, chain[0]), Some(k.b));
+        for v in chain.into_iter().skip(1) {
             assert_eq!(home(&k.m, v), Some(head), "{v:?} must stay with 127");
         }
         let without = k.m.write();
