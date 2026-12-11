@@ -110,9 +110,13 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(CONTROLS_SECTION, "keyboard_driving", if mouse::keyboard_driving_wanted() { "1" } else { "0" }));
     // A preset profile is its name; only a custom layout lists its keys.
     if profile == Profile::Custom {
-        for m in mouse::CONTROLS {
-            if let Some(text) = mouse::binding_text(m.key) {
-                out.push(entry(CONTROLS_SECTION, m.key, text));
+        for key in mouse::CONTROLS
+            .iter()
+            .map(|m| m.key)
+            .chain(mouse::INI_ONLY_BINDINGS.iter().copied())
+        {
+            if let Some(text) = mouse::binding_text(key) {
+                out.push(entry(CONTROLS_SECTION, key, text));
             }
         }
     }
@@ -315,10 +319,14 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     Some(m) => plan.controls.vehicle_auto_center = Some(m),
                     None => bad(&mut plan),
                 },
-                key => match mouse::CONTROLS.iter().find(|m| m.key == key) {
+                key => match mouse::binding_spec(key) {
                     None => plan.ignored.push(name),
-                    Some(m) => match mouse::clean_binding(&l.value) {
-                        Some(text) => plan.controls.binds.push((m.key, text)),
+                    Some((key, _)) if mouse::INI_ONLY_BINDINGS.contains(&key)
+                        && l.value.eq_ignore_ascii_case("default") => {
+                        plan.controls.binds.push((key, None));
+                    }
+                    Some((key, _)) => match mouse::clean_binding(&l.value) {
+                        Some(text) => plan.controls.binds.push((key, Some(text))),
                         None => bad(&mut plan),
                     },
                 },
@@ -363,12 +371,10 @@ fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
         && !(key == "ds_haptics" && haptics_live)
 }
 
-/// Whether the Controls values to import wait for the next start: keyboard
-/// driving is read once at the title's start (`running`: what the title runs
-/// with), and the vehicle camera's auto-center only without its hook.
-fn controls_need_restart(c: &ControlsImport, running_keyboard_driving: bool, auto_center_now: AutoCenterMode, hook_active: bool) -> bool {
-    c.keyboard_driving.is_some_and(|v| v != running_keyboard_driving)
-        || (!hook_active && c.vehicle_auto_center.is_some_and(|m| m != auto_center_now))
+/// Whether the Controls values to import wait for the next start: only the vehicle camera's
+/// auto-center, without its hook (keyboard driving applies at once).
+fn controls_need_restart(c: &ControlsImport, auto_center_now: AutoCenterMode, hook_active: bool) -> bool {
+    !hook_active && c.vehicle_auto_center.is_some_and(|m| m != auto_center_now)
 }
 
 /// Puts a checked plan into the menu: every value through the menu's own
@@ -431,7 +437,6 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     // Read before the import changes them: what runs now against what is asked.
     let controls_restart = controls_need_restart(
         &controls,
-        crate::vehicle::keyboard_driving(),
         mouse::vehicle_auto_center_mode(),
         crate::vehicle::auto_center_hook_active(),
     );
@@ -505,14 +510,23 @@ fn strip_verbatim(text: &str) -> String {
 }
 
 /// `text` in at most `width` columns, its end kept (`...` before it).
+/// Columns as the panel counts them: a CJK character takes two, so a path
+/// under a Chinese or Japanese user name still fits its line.
 fn shorten_tail(text: &str, width: usize) -> String {
-    let n = text.chars().count();
-    if n <= width {
+    use larp_core::i18n::{char_width, display_width};
+    if display_width(text) <= width {
         return text.to_owned();
     }
-    let keep = width.saturating_sub(3);
-    let tail: String = text.chars().skip(n - keep).collect();
-    format!("...{tail}")
+    let room = width.saturating_sub(3);
+    let (mut used, mut start) = (0, text.len());
+    for (at, c) in text.char_indices().rev() {
+        used += char_width(c);
+        if used > room {
+            break;
+        }
+        start = at;
+    }
+    format!("...{}", &text[start..])
 }
 
 /// Where the export is written: beside `settings.ini`.
@@ -768,10 +782,57 @@ mod tests {
         assert_eq!(c.vehicle_auto_center, Some(AutoCenterMode::Auto));
         assert_eq!(
             c.binds,
-            [("move_up", "Up".to_owned()), ("enter_vehicle", "F, E".to_owned()), ("jump", "none".to_owned())]
+            [("move_up", Some("Up".to_owned())), ("enter_vehicle", Some("F, E".to_owned())), ("jump", Some("none".to_owned()))]
         );
         assert_eq!(c.keyboard_driving, Some(true));
         assert_eq!(plan.count(), 2 + 3 + 1 + 5 + 3);
+    }
+
+    #[test]
+    fn auxiliary_bindings_restore_custom_keys_and_defaults() {
+        let text = render(&[
+            entry(CONTROLS_SECTION, "profile", "custom"),
+            entry(CONTROLS_SECTION, "map", "none"),
+            entry(CONTROLS_SECTION, "confirm", "F8"),
+            entry(CONTROLS_SECTION, "cancel", "default"),
+        ]);
+        let planned = plan(&parse(&text).unwrap());
+        assert!(planned.skipped.is_empty() && planned.ignored.is_empty());
+        assert_eq!(
+            planned.controls.binds,
+            [("map", Some("none".to_owned())), ("confirm", Some("F8".to_owned())), ("cancel", None)]
+        );
+    }
+
+    #[test]
+    fn custom_and_classic_backups_restore_their_controls_on_disk() {
+        let ini = b"profile = custom\nmelee = Mouse3, B, Mouse3\nconfirm = F8\npause = F7\nmap = none\nextra_key = keep\n";
+        super::super::look::tests::with_controls(ini, |state, path| {
+            let backup = || plan(&parse(&render(&snapshot(state))).unwrap()).controls;
+            let custom = backup();
+            assert_eq!(custom.profile, Some(Profile::Custom));
+
+            mouse::set_profile(Profile::Classic).unwrap();
+            let classic = backup();
+            assert_eq!(classic.profile, Some(Profile::Classic));
+            assert!(classic.binds.is_empty());
+
+            mouse::import_controls(&custom).unwrap();
+            assert_eq!(mouse::profile(), Profile::Custom);
+            let saved = std::fs::read_to_string(path).unwrap();
+            for expected in ["melee = Mouse3, B", "confirm = F8", "pause = F7", "map = none", "extra_key = keep"] {
+                assert!(saved.lines().any(|line| line == expected), "{expected}");
+            }
+            assert!(!saved.lines().any(|line| line.starts_with("cancel =")));
+
+            mouse::import_controls(&classic).unwrap();
+            assert_eq!(mouse::profile(), Profile::Classic);
+            let saved = std::fs::read_to_string(path).unwrap();
+            for expected in ["confirm = ENTER", "cancel = BACKSPACE", "pause = P", "map = none", "extra_key = keep"] {
+                assert!(saved.lines().any(|line| line == expected), "{expected}");
+            }
+            assert!(!saved.lines().any(|line| line.starts_with("melee =")));
+        });
     }
 
     #[test]
@@ -920,7 +981,7 @@ mod tests {
         assert_eq!(planned.starts.len(), 1);
         assert_eq!(STARTS[planned.starts[0].0].values[planned.starts[0].1].0, v1);
         assert_eq!(planned.controls.sensitivity, Some(2.0));
-        assert_eq!(planned.controls.binds, [("move_up", "Down".to_owned())]);
+        assert_eq!(planned.controls.binds, [("move_up", Some("Down".to_owned()))]);
         assert_eq!(planned.count(), 1 + 1 + 1 + 2);
         // A later bad line is the one that counts: the earlier good value is not applied.
         let text = "[larp-settings]\nversion = 1\n[menu]\nsee = 40\nsee = banana\n";
@@ -943,18 +1004,18 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_driving_and_the_auto_center_without_its_hook_ask_for_a_restart() {
+    fn only_the_auto_center_without_its_hook_asks_for_a_restart() {
         let none = ControlsImport::default();
         let drive = |on| ControlsImport { keyboard_driving: Some(on), ..Default::default() };
         let center = |m| ControlsImport { vehicle_auto_center: Some(m), ..Default::default() };
-        assert!(!controls_need_restart(&none, false, AutoCenterMode::Auto, false));
-        assert!(controls_need_restart(&drive(true), false, AutoCenterMode::Auto, true));
-        assert!(controls_need_restart(&drive(false), true, AutoCenterMode::Auto, true));
-        assert!(!controls_need_restart(&drive(true), true, AutoCenterMode::Auto, true), "as it runs");
+        assert!(!controls_need_restart(&none, AutoCenterMode::Auto, false));
+        // Keyboard driving applies at once.
+        assert!(!controls_need_restart(&drive(true), AutoCenterMode::Auto, true));
+        assert!(!controls_need_restart(&drive(false), AutoCenterMode::Auto, false));
         // The auto-center is live with its hook, a restart without it.
-        assert!(!controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, true));
-        assert!(controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, false));
-        assert!(!controls_need_restart(&center(AutoCenterMode::Auto), false, AutoCenterMode::Auto, false));
+        assert!(!controls_need_restart(&center(AutoCenterMode::Off), AutoCenterMode::Auto, true));
+        assert!(controls_need_restart(&center(AutoCenterMode::Off), AutoCenterMode::Auto, false));
+        assert!(!controls_need_restart(&center(AutoCenterMode::Auto), AutoCenterMode::Auto, false));
     }
 
     #[test]
@@ -984,5 +1045,29 @@ mod tests {
         let s = shorten_tail(r"C:\Users\someone\AppData\Local\Game\larp-settings-export.ini", 30);
         assert_eq!(s.chars().count(), 30);
         assert!(s.starts_with("...") && s.ends_with("larp-settings-export.ini"), "{s}");
+    }
+
+    #[test]
+    fn a_path_with_cjk_names_fits_its_columns() {
+        use larp_core::i18n::display_width;
+        let path = r"C:\Users\张伟\文档\我的游戏\存档\larp-settings-export.ini";
+        for width in [28, 30, 31, 34, 40] {
+            let s = shorten_tail(path, width);
+            assert!(
+                display_width(&s) <= width,
+                "{s} is {} columns, not {width}",
+                display_width(&s)
+            );
+            assert!(
+                display_width(&s) >= width - 1,
+                "{s} wastes room in {width} columns"
+            );
+            assert!(
+                s.starts_with("...") && s.ends_with("larp-settings-export.ini"),
+                "{s}"
+            );
+        }
+        // A path that fits in columns is left whole.
+        assert_eq!(shorten_tail(r"C:\张伟\a.ini", 13), r"C:\张伟\a.ini");
     }
 }
