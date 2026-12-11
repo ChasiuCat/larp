@@ -48,6 +48,12 @@ PROCESS_VM_READ = 0x0010
 PDH_FMT_DOUBLE = 0x00000200
 PDH_CSTATUS_VALID_DATA = 0
 PDH_CSTATUS_NEW_DATA = 1
+PDH_COUNTER_PATHS = {
+    "pages_input_per_sec": r"\Memory\Pages Input/sec",
+    "page_reads_per_sec": r"\Memory\Page Reads/sec",
+    "disk_read_bytes_per_sec": r"\PhysicalDisk(_Total)\Disk Read Bytes/sec",
+    "disk_read_latency_ms": r"\PhysicalDisk(_Total)\Avg. Disk sec/Read",
+}
 
 
 class MEMORYSTATUSEX(ctypes.Structure):
@@ -161,7 +167,18 @@ def summarize(rows: list[dict]) -> dict:
         found = values(key)
         return min(found) if found else None
 
-    page_faults = values("process_page_faults")
+    page_faults = [row.get("process_page_faults") for row in rows]
+    page_faults_delta = None
+    if len(page_faults) >= 2 and all(
+        isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 0xFFFFFFFF
+        for value in page_faults
+    ):
+        # PageFaultCount is a DWORD; accumulate each interval so multiple
+        # counter rollovers within one capture are not lost.
+        page_faults_delta = sum(
+            (current - previous) & 0xFFFFFFFF
+            for previous, current in zip(page_faults, page_faults[1:])
+        )
     return {
         "samples": len(rows),
         "peak_process_working_set_mib": _mib(peak("process_working_set_bytes")),
@@ -176,7 +193,7 @@ def summarize(rows: list[dict]) -> dict:
         "peak_page_reads_per_sec": peak("page_reads_per_sec"),
         "peak_disk_read_mib_per_sec": _mib(peak("disk_read_bytes_per_sec")),
         "peak_disk_read_latency_ms": peak("disk_read_latency_ms"),
-        "process_page_faults_delta": int(page_faults[-1] - page_faults[0]) if len(page_faults) >= 2 else None,
+        "process_page_faults_delta": page_faults_delta,
     }
 
 
@@ -224,26 +241,37 @@ class WindowsSampler:
             pdh.PdhCloseQuery.argtypes = [wintypes.HANDLE]
             pdh.PdhCloseQuery.restype = wintypes.LONG
             query = wintypes.HANDLE()
-            if pdh.PdhOpenQueryW(None, 0, ctypes.byref(query)) != 0:
+            status = pdh.PdhOpenQueryW(None, 0, ctypes.byref(query))
+            if status != 0:
+                print(
+                    f"sample_memory.py: PDH query unavailable (status 0x{int(status) & 0xFFFFFFFF:08X})",
+                    file=sys.stderr,
+                )
                 return
             self.pdh = pdh
             self.pdh_query = query
-            paths = {
-                "pages_input_per_sec": r"\Memory\Pages Input/sec",
-                "page_reads_per_sec": r"\Memory\Page Reads/sec",
-                "disk_read_bytes_per_sec": r"\PhysicalDisk(_Total)\Disk Read Bytes/sec",
-                "disk_read_latency_ms": r"\PhysicalDisk(_Total)\Avg. Disk sec/Read",
-            }
-            for name, path in paths.items():
+            for name, path in PDH_COUNTER_PATHS.items():
                 counter = wintypes.HANDLE()
-                if pdh.PdhAddEnglishCounterW(query, path, 0, ctypes.byref(counter)) == 0:
+                status = pdh.PdhAddEnglishCounterW(query, path, 0, ctypes.byref(counter))
+                if status == 0:
                     self.pdh_counters[name] = counter
+                else:
+                    print(
+                        f"sample_memory.py: PDH counter unavailable: {path} "
+                        f"(status 0x{int(status) & 0xFFFFFFFF:08X})",
+                        file=sys.stderr,
+                    )
             pdh.PdhCollectQueryData(query)  # prime rate counters; first values may be unavailable
-        except (AttributeError, OSError):
+        except (AttributeError, OSError) as exc:
+            print(f"sample_memory.py: PDH counters unavailable: {exc}", file=sys.stderr)
             if self.pdh_query is not None:
                 self.pdh.PdhCloseQuery(self.pdh_query)
                 self.pdh_query = None
             self.pdh_counters.clear()
+
+    @property
+    def pdh_counters_available(self) -> list[str]:
+        return sorted(self.pdh_counters)
 
     def _counter_values(self) -> dict:
         result = {name: None for name in (
@@ -342,6 +370,7 @@ def capture(pid: int, duration_sec: float, interval_ms: int, output: Path) -> tu
             if next_sample <= now:
                 next_sample = now + interval_ms / 1000.0
             time.sleep(max(0.0, min(next_sample, deadline) - now))
+        pdh_counters_available = list(sampler.pdh_counters_available)
 
     summary = {
         "schema": "larp-memory-pressure@1",
@@ -349,6 +378,7 @@ def capture(pid: int, duration_sec: float, interval_ms: int, output: Path) -> tu
         "started_utc": started,
         "duration_sec_requested": duration_sec,
         "interval_ms": interval_ms,
+        "pdh_counters_available": pdh_counters_available,
         "metrics": summarize(rows),
     }
     summary_path = output.with_name(output.stem + ".summary.json")
