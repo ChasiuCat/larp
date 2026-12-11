@@ -11,6 +11,7 @@ mod fgtools;
 mod header;
 mod heap_events;
 mod hooks;
+mod membership;
 mod host_name;
 mod hud_virtual;
 mod inspect;

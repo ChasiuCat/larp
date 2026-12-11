@@ -1373,6 +1373,7 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    pub offline_membership: Option<OfflineMembership>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2122,6 +2123,64 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    offline_membership: Some(OfflineMembership {
+        // rlScMembership::Update(): push rsi; sub rsp, 20h.
+        update: Function {
+            rva: 0x3DB_A940,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        // rlScMembership::ApplyMembershipInfo(slot, info, source, eval_state_ptr).
+        apply_membership_info: Function {
+            rva: 0x3DB_B130,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78],
+            rip_relative: &[],
+        },
+        // Recursive lock on rlScMembership's mutex.
+        mutex_lock: Function {
+            rva: 0x000_4B40,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        // Recursive unlock on rlScMembership's mutex.
+        mutex_unlock: Function {
+            rva: 0x4D9_DAB0,
+            entry: &[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A],
+            rip_relative: &[],
+        },
+        // rlScMembership::HasMembership(gamer, sub_idx) -> bool (signature check).
+        has_membership: Function {
+            rva: 0x19C_F6B0,
+            entry: &[
+                0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D, 0x1D, 0x22, 0x1B, 0xEC, 0x07,
+            ],
+            rip_relative: &[10],
+        },
+        // Syncs cached profile setting 0x4b1 from rlScMembership into CProfileSettings.
+        sync_profile: Function {
+            rva: 0x40E_C4B0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x58, 0xE8, 0x55, 0xC1, 0x17, 0x01],
+            rip_relative: &[],
+        },
+        // Updates the membership UI singleton flag.
+        set_ui_flag: Function {
+            rva: 0x5A4_CFA0,
+            entry: &[0x89, 0xCA, 0x48, 0x8B, 0x0D, 0xEF, 0x7D, 0x3D, 0x04, 0x48, 0x85, 0xC9],
+            rip_relative: &[5],
+        },
+        label_rva: 0x678_6B62,
+        label_bytes: b"GTAPLUS\0",
+        initialized_rva: 0x989_0F90,
+        slots_rva: 0x989_0FA0,
+        listeners_head_rva: 0x989_11C0,
+        mutex_rva: 0x989_11E0,
+        signed_in_local_rva: 0x713_4A90,
+        signed_in_online_rva: 0x713_4A94,
+        ros_credentials_rva: 0x713_4A98,
+        entitlement_mgr_rva: 0x801_8548,
+        profile_settings_rva: 0xAAD_4500,
+        ui_singleton_rva: 0x9E2_4D98,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2147,6 +2206,51 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+}
+
+/// Build-specific symbols for offline subscription membership reporting
+/// (`LARP_GTA_PLUS`, `apps/larp/src/membership.rs`). Never modifies files
+/// on disk; only seeds the in-memory `rlScMembership` table for offline
+/// local gamers when explicitly enabled.
+#[derive(Debug, Clone, Copy)]
+pub struct OfflineMembership {
+    /// `rlScMembership::Update()` on the title's network update thread.
+    pub update: Function,
+    /// `rlScMembership::ApplyMembershipInfo(slot, info, source, eval_state_ptr)`.
+    pub apply_membership_info: Function,
+    /// Recursive lock helper on `rlScMembership`'s mutex.
+    pub mutex_lock: Function,
+    /// Recursive unlock helper on `rlScMembership`'s mutex.
+    pub mutex_unlock: Function,
+    /// `rlScMembership::HasMembership(gamer, sub_idx) -> bool` (signature check).
+    pub has_membership: Function,
+    /// Syncs cached profile setting `0x4b1` into `CProfileSettings`.
+    pub sync_profile: Function,
+    /// Updates the membership UI singleton flag.
+    pub set_ui_flag: Function,
+    /// Read-only `"GTAPLUS\0"` label RVA verified before arming.
+    pub label_rva: usize,
+    pub label_bytes: &'static [u8],
+    /// `bool s_Initialized`.
+    pub initialized_rva: usize,
+    /// `GamerMembership[4]` table base RVA (stride `0x88`).
+    pub slots_rva: usize,
+    /// Intrusive event listener list head (`rlScMembershipEvent`).
+    pub listeners_head_rva: usize,
+    /// Recursive mutex global RVA.
+    pub mutex_rva: usize,
+    /// Per-gamer signed-in locally flags (`[u8; 4]`).
+    pub signed_in_local_rva: usize,
+    /// Per-gamer signed-in online flags (`[u8; 4]`).
+    pub signed_in_online_rva: usize,
+    /// Per-gamer valid ROS credentials flags (`[u8; 4]`).
+    pub ros_credentials_rva: usize,
+    /// Account entitlement/perk manager singleton pointer.
+    pub entitlement_mgr_rva: usize,
+    /// `CProfileSettings` singleton pointer (`[ptr + 0x20] == 1` when ready).
+    pub profile_settings_rva: usize,
+    /// UI membership flag singleton pointer.
+    pub ui_singleton_rva: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2216,5 +2320,50 @@ mod tests {
         for pair in phases.names.windows(2) {
             assert!(pair[0].0 < pair[1].0, "phase IDs must stay strictly sorted and unique");
         }
+    }
+
+    #[test]
+    fn offline_membership_table_meets_detour_invariants() {
+        for h in HOOKS {
+            let Some(m) = h.offline_membership else { continue };
+            assert!(
+                (5..=19).contains(&m.update.entry.len()),
+                "detour prologue length must be in 5..=19, got {}",
+                m.update.entry.len()
+            );
+            assert!(
+                m.update.rip_relative.is_empty(),
+                "offline_membership update prologue must have no RIP-relative operands"
+            );
+            assert_eq!(m.label_bytes, b"GTAPLUS\0");
+            for rva in [
+                m.update.rva,
+                m.apply_membership_info.rva,
+                m.mutex_lock.rva,
+                m.mutex_unlock.rva,
+                m.has_membership.rva,
+                m.sync_profile.rva,
+                m.set_ui_flag.rva,
+                m.label_rva,
+                m.initialized_rva,
+                m.slots_rva,
+                m.listeners_head_rva,
+                m.mutex_rva,
+                m.signed_in_local_rva,
+                m.signed_in_online_rva,
+                m.ros_credentials_rva,
+                m.entitlement_mgr_rva,
+                m.profile_settings_rva,
+                m.ui_singleton_rva,
+            ] {
+                assert_ne!(rva, 0, "offline_membership RVA must be non-zero");
+            }
+        }
+        let m = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.offline_membership)
+            .expect("1.0.2.1 offline_membership entry");
+        assert_eq!(m.update.rva, 0x3DB_A940);
+        assert_eq!(m.update.entry, &[0x56, 0x48, 0x83, 0xEC, 0x20]);
+        assert_eq!(m.apply_membership_info.rva, 0x3DB_B130);
     }
 }
