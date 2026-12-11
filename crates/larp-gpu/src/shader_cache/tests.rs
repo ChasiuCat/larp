@@ -46,6 +46,34 @@ impl Drop for TempCacheDir {
 
 static EMPTY_SWITCHES: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
 
+pub(crate) fn live_key() -> [u8; 32] {
+    *build()
+}
+
+pub(crate) fn key_for_sources(sources: &[&str]) -> [u8; 32] {
+    with_current_settings(|settings| {
+        build_digest(&BuildKeyInputs {
+            sources_digest: sources_digest_from(sources.iter().copied()),
+            settings: *settings,
+        })
+    })
+}
+
+pub(crate) fn assert_key_reuse(initial: &[u8; 32], candidate: &[u8; 32], expected: bool) {
+    let _guard = lock_cached();
+    let dir = TempCacheDir::new();
+    let cache = Cache::open(&dir.0).expect("open shader cache");
+    let read = |key, dxil| {
+        cached(&cache, "shader.dxil", key, false, false, &[0; 32], b"translation-key-matrix", |_| {
+            let mut shader = minimal_shader();
+            shader.dxil = vec![dxil];
+            Ok(shader)
+        }).expect("translate shader").dxil
+    };
+    assert_eq!(read(initial, 1), [1]);
+    assert_eq!(read(candidate, 2), [if expected { 1 } else { 2 }]);
+}
+
 fn base_settings() -> SettingsKeyInputs<'static> {
     SettingsKeyInputs {
         loop_limit: larp_shader::emit::DEFAULT_LOOP_LIMIT,

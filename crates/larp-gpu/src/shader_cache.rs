@@ -93,8 +93,12 @@ fn hash_tagged(hash: &mut blake3::Hasher, domain: &[u8], key: &[u8], value: &[u8
 /// Length-prefixed BLAKE3 digest of `larp_shader::sources()` and this file
 /// (the cache entry encoding).
 fn sources_digest() -> [u8; 32] {
+    sources_digest_from(larp_shader::sources().iter().copied())
+}
+
+fn sources_digest_from<'a>(sources: impl IntoIterator<Item = &'a str>) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+    for source in sources.into_iter().chain([include_str!("shader_cache.rs")]) {
         hash_bytes(&mut hash, source.as_bytes());
     }
     *hash.finalize().as_bytes()
@@ -554,4 +558,4 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

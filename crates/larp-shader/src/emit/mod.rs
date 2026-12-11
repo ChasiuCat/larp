@@ -197,10 +197,11 @@ pub fn shader_opt() -> u32 {
 }
 
 /// Whether mesh primitive exports strip edge flags from their vertex indices.
-/// Only `LARP_MESH_EDGE_FLAGS=1` enables this translation setting.
+/// Only `LARP_MESH_EDGE_FLAGS=1` enables this translation setting. Ignore
+/// surrounding whitespace, including the space cmd keeps before `&&`.
 pub fn mesh_edge_flags() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var("LARP_MESH_EDGE_FLAGS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
