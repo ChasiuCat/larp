@@ -601,7 +601,6 @@ struct PendingSlotWord {
     phi: V,
     block: usize,
     args: PendingSlotWordArgs,
-    depth: u32,
 }
 
 /// How a mesh shader's dynamic vertex or primitive count is obtained at
@@ -13002,24 +13001,23 @@ impl<'a> Lower<'a> {
     fn slot_word_key(
         &self,
         src: &Source,
-        depth: u32,
         visited: &mut HashSet<*const Source>,
     ) -> Option<SlotWordKey> {
         match src {
             Source::Loaded { load, first } => {
                 self.is_heap_load(*load).then_some(SlotWordKey::Loaded(*load, *first))
             }
-            Source::Select { scc, args } if depth > 0 && args.len() == 2 => {
-                let a = self.slot_word_key(&args[0], depth - 1, visited)?;
-                let b = self.slot_word_key(&args[1], depth - 1, visited)?;
+            Source::Select { scc, args } if args.len() == 2 => {
+                let a = self.slot_word_key(&args[0], visited)?;
+                let b = self.slot_word_key(&args[1], visited)?;
                 Some(SlotWordKey::Select(*scc, vec![a, b]))
             }
-            Source::Lanes { mask, args } if depth > 0 && args.len() == 2 => {
-                let a = self.slot_word_key(&args[0], depth - 1, visited)?;
-                let b = self.slot_word_key(&args[1], depth - 1, visited)?;
+            Source::Lanes { mask, args } if args.len() == 2 => {
+                let a = self.slot_word_key(&args[0], visited)?;
+                let b = self.slot_word_key(&args[1], visited)?;
                 Some(SlotWordKey::Lanes(*mask, vec![a, b]))
             }
-            Source::LanePhi { block, args } if depth > 0 => {
+            Source::LanePhi { block, args } => {
                 self.block[*block]?;
                 if !visited.insert(src as *const Source) {
                     return Some(SlotWordKey::BackRef(*block));
@@ -13032,7 +13030,7 @@ impl<'a> Lower<'a> {
                     }
                     match opt {
                         Some(a) => {
-                            let Some(k) = self.slot_word_key(a, depth - 1, visited) else {
+                            let Some(k) = self.slot_word_key(a, visited) else {
                                 visited.remove(&(src as *const Source));
                                 return None;
                             };
@@ -13045,7 +13043,7 @@ impl<'a> Lower<'a> {
                 visited.remove(&(src as *const Source));
                 any_some.then_some(SlotWordKey::LanePhi(*block, keys))
             }
-            Source::Phi { block, args } if depth > 0 => {
+            Source::Phi { block, args } => {
                 self.block[*block]?;
                 if !visited.insert(src as *const Source) {
                     return Some(SlotWordKey::BackRef(*block));
@@ -13055,7 +13053,7 @@ impl<'a> Lower<'a> {
                     if self.block[q].is_none() {
                         continue;
                     }
-                    let Some(k) = self.slot_word_key(a, depth - 1, visited) else {
+                    let Some(k) = self.slot_word_key(a, visited) else {
                         visited.remove(&(src as *const Source));
                         return None;
                     };
@@ -13092,7 +13090,6 @@ impl<'a> Lower<'a> {
         phi: V,
         block: usize,
         args: PendingSlotWordArgsRef<'_>,
-        depth: u32,
     ) -> Result<(), Why> {
         let p = self.x.p;
         let mut incoming = Vec::new();
@@ -13105,7 +13102,7 @@ impl<'a> Lower<'a> {
                     let tail = self.tail[q].ok_or("a descriptor joined from a later block")?;
                     let at = self.edges.get(&(q, block)).copied().unwrap_or(tail);
                     let here = std::mem::replace(&mut self.cur, at);
-                    let res = self.slot_word_inner(arg, depth - 1);
+                    let res = self.slot_word(arg);
                     self.cur = here;
                     let word = res?.ok_or("a composite slot_word without a heap leaf")?;
                     incoming.push((word, at));
@@ -13121,7 +13118,7 @@ impl<'a> Lower<'a> {
                     let word = match arg {
                         Some(arg) => {
                             let here = std::mem::replace(&mut self.cur, at);
-                            let res = self.slot_word_inner(arg, depth - 1);
+                            let res = self.slot_word(arg);
                             self.cur = here;
                             res?.ok_or("a composite slot_word without a heap leaf")?
                         }
@@ -13145,10 +13142,6 @@ impl<'a> Lower<'a> {
     /// its stride and kind ([`super::shader::SLOT_STRIDES`]), in the current
     /// block.
     fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        self.slot_word_inner(src, 8)
-    }
-
-    fn slot_word_inner(&mut self, src: &Source, depth: u32) -> Result<Option<V>, Why> {
         match src {
             Source::Loaded { load, first } => {
                 if !self.is_heap_load(*load) {
@@ -13164,9 +13157,9 @@ impl<'a> Lower<'a> {
                 Ok(Some(v))
             }
             Source::Lanes { mask, args } | Source::Select { scc: mask, args }
-                if depth > 0 && args.len() == 2 =>
+                if args.len() == 2 =>
             {
-                let Some(key) = self.slot_word_key(src, depth, &mut HashSet::new()) else {
+                let Some(key) = self.slot_word_key(src, &mut HashSet::new()) else {
                     return Ok(None);
                 };
                 let cache_key = (self.cur, key);
@@ -13187,10 +13180,9 @@ impl<'a> Lower<'a> {
                         _ => return Err("SCC without a value"),
                     }
                 };
-                let (Some(set), Some(clear)) = (
-                    self.slot_word_inner(&args[0], depth - 1)?,
-                    self.slot_word_inner(&args[1], depth - 1)?,
-                ) else {
+                let (Some(set), Some(clear)) =
+                    (self.slot_word(&args[0])?, self.slot_word(&args[1])?)
+                else {
                     return Ok(None);
                 };
                 let v = self.s.m.select(self.cur, cond, set, clear);
@@ -13201,18 +13193,12 @@ impl<'a> Lower<'a> {
                 self.composite_strides.insert(cache_key, v);
                 Ok(Some(v))
             }
-            Source::LanePhi { block, args } if depth > 0 => self.slot_word_phi(
-                src,
-                *block,
-                PendingSlotWordArgsRef::LanePhi(args),
-                depth,
-            ),
-            Source::Phi { block, args } if depth > 0 => self.slot_word_phi(
-                src,
-                *block,
-                PendingSlotWordArgsRef::Phi(args),
-                depth,
-            ),
+            Source::LanePhi { block, args } => {
+                self.slot_word_phi(src, *block, PendingSlotWordArgsRef::LanePhi(args))
+            }
+            Source::Phi { block, args } => {
+                self.slot_word_phi(src, *block, PendingSlotWordArgsRef::Phi(args))
+            }
             _ => Ok(None),
         }
     }
@@ -13222,9 +13208,8 @@ impl<'a> Lower<'a> {
         src: &Source,
         block: usize,
         args: PendingSlotWordArgsRef<'_>,
-        depth: u32,
     ) -> Result<Option<V>, Why> {
-        let Some(key) = self.slot_word_key(src, depth, &mut HashSet::new()) else {
+        let Some(key) = self.slot_word_key(src, &mut HashSet::new()) else {
             return Ok(None);
         };
         let join = self.block[block].expect("checked by slot_word_key");
@@ -13247,14 +13232,9 @@ impl<'a> Lower<'a> {
                 PendingSlotWordArgsRef::Phi(a) => PendingSlotWordArgs::Phi(a.to_vec()),
                 PendingSlotWordArgsRef::LanePhi(a) => PendingSlotWordArgs::LanePhi(a.to_vec()),
             };
-            self.pending_slot_words.push(PendingSlotWord {
-                phi,
-                block,
-                args: owned,
-                depth,
-            });
+            self.pending_slot_words.push(PendingSlotWord { phi, block, args: owned });
         } else {
-            self.fill_slot_word_phi(phi, block, args, depth)?;
+            self.fill_slot_word_phi(phi, block, args)?;
         }
         Ok(Some(phi))
     }
@@ -18823,7 +18803,7 @@ impl<'a> Lower<'a> {
             self.s.m.set_phi(m, incoming);
         }
         for p_sw in std::mem::take(&mut self.pending_slot_words) {
-            self.fill_slot_word_phi(p_sw.phi, p_sw.block, p_sw.args.as_ref(), p_sw.depth)
+            self.fill_slot_word_phi(p_sw.phi, p_sw.block, p_sw.args.as_ref())
                 .map_err(|w| unsupported(p.blocks[p_sw.block].offset, w))?;
         }
         for (phi, block, args, sampler, depth) in std::mem::take(&mut self.pending_descriptor_phis) {

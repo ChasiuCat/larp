@@ -5772,4 +5772,57 @@ mod gpu {
         assert!(ran > 0, "no SM 6.6 device");
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
+
+    #[test]
+    fn composite_slot_word_resolves_full_max_joins_depth_and_rejects_excess() {
+        let make_phi_chain = |levels: u8| {
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128 + 1)];
+            body.extend(s_load_dwordx4_at(20, 6, 2)); // initial heap leaf
+            for step in 0..levels {
+                let then_load = s_load_dwordx4_at(20, 6, 3);
+                body.push(sopc(0x07, 3, 0x80 + step)); // s_cmp_lg_u32 s3, step
+                body.push(sopp(0x04, then_load.len() as i16)); // s_cbranch_scc0 -> merge
+                body.extend(then_load);
+            }
+            let load = mubuf(0x83, 6, 5, 20, true, 0);
+            let out = [vop1(0x001, 0, vgpr(6)), vop1(0x001, 0, vgpr(6))];
+            body.extend_from_slice(&load);
+            body.extend_from_slice(&out);
+            body
+        };
+        // Full MAX_JOINS (8) nested Phi joins resolve all 8 composite slot_words with no depth cap in lower.rs.
+        let body8 = make_phi_chain(8);
+        build_cs_checked(
+            &body8,
+            true,
+            |res| {
+                assert!(
+                    res.descriptors.iter().any(|d| matches!(d.source, resource::Source::Phi { .. })),
+                    "expected nested Source::Phi descriptor"
+                );
+            },
+            |lowered| {
+                assert_eq!(
+                    lowered.slot_word_composites_emitted, 8,
+                    "all 8 nested Phi levels must emit composite slot_word phis, got {}",
+                    lowered.slot_word_composites_emitted
+                );
+            },
+        );
+        // A 9th nested Phi is explicitly rejected by resource::track (MAX_JOINS) rather than silently omitted.
+        let body9 = make_phi_chain(9);
+        let err = std::panic::catch_unwind(|| {
+            build_cs_checked(&body9, true, |_| {}, |_| {});
+        })
+        .expect_err("expected explicit MAX_JOINS rejection");
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            msg.contains("a descriptor joined too often"),
+            "expected explicit MAX_JOINS rejection, got {msg:?}"
+        );
+    }
 }
