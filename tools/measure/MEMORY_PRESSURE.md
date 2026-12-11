@@ -19,12 +19,23 @@ the pagefile volume. Optional PDH counters remain `null` when Windows does
 not expose them; they are never reported as zero. The first rate sample is
 also `null` while PDH establishes its interval.
 
-`process_page_faults` is cumulative and includes soft faults. Use
-`pages_input_per_sec` as the system hard-page-in signal; it includes hard
-page-ins from mapped files as well as the pagefile. Commit is system-wide,
-not attributed to the target process. Run the same save/route and capture
-window for both A and B builds; compare peak private bytes, minimum commit
-headroom, hard-page-in rate and disk latency together with PresentMon p95/p99.
+The summary JSON's `pdh_counters_available` list names the counters that PDH
+successfully registered. If a counter is absent from that list, it was not
+measured; a null first rate sample for a listed counter is expected. Failed
+counter registrations are reported to stderr with the counter path and status.
+If the paging and disk columns are empty and `pdh_counters_available` is
+empty, the performance counters on this PC are unavailable; `lodctr /R` from
+an elevated prompt rebuilds the counter settings.
+
+`process_page_faults` is cumulative and includes soft faults. Its summary
+delta accumulates each adjacent sample interval modulo the 32-bit counter
+range, so DWORD rollovers are counted even when they happen more than once
+during a capture. Use `pages_input_per_sec` as the system hard-page-in signal;
+it includes hard page-ins from mapped files as well as the pagefile. Commit is
+system-wide, not attributed to the target process. Run the same save/route and
+capture window for both A and B builds; compare peak private bytes, minimum
+commit headroom, hard-page-in rate and disk latency together with PresentMon
+p95/p99.
 
 The sampler requires Windows 10+ and a PID that remains alive for the capture.
 It can be stopped with Ctrl+C; the CSV is flushed after every sample, though a

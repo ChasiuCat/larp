@@ -8,14 +8,17 @@ import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sample_memory import (
     CSV_FIELDS,
     PDH_CSTATUS_VALID_DATA,
+    PDH_COUNTER_PATHS,
     PDH_FMT_COUNTERVALUE,
     WindowsSampler,
     capture,
@@ -66,6 +69,18 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual(result["peak_disk_read_latency_ms"], 12.5)
         self.assertEqual(result["process_page_faults_delta"], 75)
 
+    def test_page_fault_delta_accumulates_multiple_dword_rollovers(self):
+        rows = [
+            {"process_page_faults": 0xFFFFFFFE},
+            {"process_page_faults": 3},
+            {"process_page_faults": 0xFFFFFFFE},
+            {"process_page_faults": 3},
+        ]
+
+        result = summarize(rows)
+
+        self.assertEqual(result["process_page_faults_delta"], 0x100000005)
+
     def test_unavailable_optional_counters_stay_null(self):
         result = summarize([{
             "process_working_set_bytes": 10 * 1024 * 1024,
@@ -89,6 +104,35 @@ class SummarizeTests(unittest.TestCase):
     def test_empty_capture_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "at least one"):
             summarize([])
+
+    def test_open_pdh_reports_unavailable_counters_and_lists_available_ones(self):
+        def open_query(_source, _userdata, query_ptr):
+            ctypes.cast(query_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value = 1
+            return 0
+
+        def add_counter(_query, path, _userdata, counter_ptr):
+            if path == PDH_COUNTER_PATHS["pages_input_per_sec"]:
+                ctypes.cast(counter_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value = 2
+                return 0
+            return ctypes.c_long(0xC0000BB8).value
+
+        pdh = Mock()
+        pdh.PdhOpenQueryW = Mock(side_effect=open_query)
+        pdh.PdhAddEnglishCounterW = Mock(side_effect=add_counter)
+        pdh.PdhCollectQueryData = Mock(return_value=0)
+        pdh.PdhCloseQuery = Mock(return_value=0)
+        sampler = WindowsSampler.__new__(WindowsSampler)
+        sampler.pdh_query = None
+        sampler.pdh_counters = {}
+        sampler._skip_pdh_rate_sample = True
+        stderr = StringIO()
+
+        with patch("sample_memory.ctypes.WinDLL", return_value=pdh, create=True), redirect_stderr(stderr):
+            sampler._open_pdh()
+
+        self.assertEqual(sampler.pdh_counters_available, ["pages_input_per_sec"])
+        self.assertIn(PDH_COUNTER_PATHS["page_reads_per_sec"], stderr.getvalue())
+        self.assertIn("0xC0000BB8", stderr.getvalue())
 
     def test_first_pdh_rate_sample_is_skipped_until_an_interval_exists(self):
         class FakePdh:
@@ -130,6 +174,8 @@ class SummarizeTests(unittest.TestCase):
         }
 
         class FakeSampler:
+            pdh_counters_available = ["pages_input_per_sec"]
+
             def __init__(self, _pid):
                 pass
 
@@ -155,6 +201,7 @@ class SummarizeTests(unittest.TestCase):
             self.assertGreaterEqual(len(rows), 1)
             self.assertEqual(list(records[0]), list(CSV_FIELDS))
             self.assertEqual(saved_summary["pid"], 123)
+            self.assertEqual(saved_summary["pdh_counters_available"], ["pages_input_per_sec"])
             self.assertEqual(saved_summary["metrics"], summary["metrics"])
             self.assertEqual(summary["metrics"]["peak_process_private_mib"], 18.0)
 
